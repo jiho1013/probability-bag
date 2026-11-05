@@ -1,0 +1,1542 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>확률의 주머니 (Probability Bag) - 하이브리드 카드 게임</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #1e1b4b;
+            color: #f8fafc;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            overflow: hidden;
+            user-select: none;
+            padding: env(safe-area-inset-top, 0px) 8px env(safe-area-inset-bottom, 0px);
+            box-sizing: border-box;
+        }
+
+        h1 {
+            margin-bottom: 10px;
+            font-size: 1.8rem;
+            font-weight: 700;
+            letter-spacing: 0.05em;
+            text-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+            color: #38bdf8;
+        }
+
+        #gameContainer {
+            position: relative;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+            border-radius: 16px;
+            overflow: hidden;
+            border: 2px solid #334155;
+        }
+
+        #gameContainer { max-width: 100%; }
+
+        canvas {
+            max-width: 100%;
+            height: auto;
+            touch-action: none;
+            display: block;
+            background-color: #0f172a;
+            cursor: default;
+        }
+
+        .instructions {
+            margin-top: 15px;
+            font-size: 0.85rem;
+            color: #94a3b8;
+            text-align: center;
+            max-width: 600px;
+            line-height: 1.5;
+        }
+    </style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+</head>
+<body>
+
+    <h1>확률의 주머니 (Probability Bag)</h1>
+    <div id="gameContainer">
+        <canvas id="gameCanvas" width="800" height="600"></canvas>
+    </div>
+    <div class="instructions">
+        
+        자신의 차례에 고른 카드 효과는 <strong>오직 이번 턴의 공 뽑기 확률에만 영향을 미칩니다.</strong>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        // --- 게임 상태 관리 ---
+        const GAME_STATE = {
+            START_SCREEN: 'START_SCREEN',
+            PLAYING: 'PLAYING',
+            ANIMATING_DRAW: 'ANIMATING_DRAW', // 공 뽑기 연출 중
+            DIFFICULTY_SELECT: 'DIFFICULTY_SELECT',
+            GAME_OVER: 'GAME_OVER'
+        };
+
+        let currentState = GAME_STATE.START_SCREEN;
+        let isAiMode = false; // 싱글 플레이어 여부
+        let isAiThinking = false; // AI 카드 선택 연출 제어
+        // 난이도 설정 (0 = 2인용). bag: 주머니 공 개수 범위, cnt: 카드 최대 수량, skill: AI가 최선을 고를 확률
+        const DIFFS = {
+            0: { label: '', bag: [5, 8], cnt: 4, myHp: 5, aiHp: 5, skill: 0.7 },
+            1: { label: '하', color: '#34d399', bag: [4, 6], cnt: 2, myHp: 5, aiHp: 3, skill: 0, ms: 18000 },
+            2: { label: '중', color: '#fbbf24', bag: [5, 8], cnt: 3, myHp: 5, aiHp: 5, skill: 0.7, ms: 15000 },
+            3: { label: '상', color: '#f43f5e', bag: [6, 10], cnt: 4, myHp: 4, aiHp: 5, skill: 1, ms: 13000 },
+            4: { label: '전설', color: '#c084fc', bag: [7, 12], cnt: 5, myHp: 3, aiHp: 6, skill: 1, ms: 11000 }
+        };
+        let difficulty = 2;
+        const curD = () => DIFFS[isAiMode ? difficulty : 0];
+        let cleared = {};
+        try { cleared = JSON.parse(localStorage.getItem('pbag_cleared') || '{}'); } catch (e) {}
+        let goBuilt = false, goButtons = [], downState = null;
+        const gameBack = { x: 15, y: 556, w: 170, h: 30 };
+        let leaveUntil = 0;
+        // 이전 단계를 모두 클리어해야 해금
+        const unlocked = d => { for (let i = 1; i < d; i++) if (!cleared[i]) return false; return true; };
+        const resetBtn = { x: 520, y: 420, w: 160, h: 45 };
+        let resetUntil = 0;
+        const inGameNow = () => currentState === GAME_STATE.PLAYING && !isAiThinking && !(isAiMode && currentTurn === 2);
+        const TURN_MS = 15000; // 턴당 제한시간(밀리초)
+        let turnDeadline = 0, turnMs = 15000;
+        const diffButtons = [1, 2, 3, 4].map((d, i) => ({ d, x: 57 + i * 175, y: 230, w: 160, h: 135, hover: false }));
+        const backButton = { x: 300, y: 420, w: 200, h: 45, hover: false };
+        let aiThinkingTimer = 0;
+
+        // 플레이어 기본 정보 (각자 독립된 HP와 주머니)
+        const players = {
+            1: {
+                name: 'Player 1',
+                hp: 5,
+                bag: [] 
+            },
+            2: {
+                name: 'Player 2', // AI 모드일 땐 'AI 컴퓨터'로 이름 변경
+                hp: 5,
+                bag: []
+            }
+        };
+
+        let currentTurn = 1; // 카드를 고르는 차례 (1 or 2)
+        let selectedCardIndex = -1; // 현재 선택된 카드 인덱스 (0, 1, 2)
+
+        // 주머니 흔들림 없는 완벽한 시각 보존용 데이터 백업 버퍼
+        let p1PreDrawBag = [];
+        let p2PreDrawBag = [];
+
+        // 카드 효과 템플릿
+        const CARD_TEMPLATES = [
+            { id: 1, title: "생존 강화", color: "#3b82f6", bg: "#172554", type: "add_blue" },
+            { id: 2, title: "위험 전가", color: "#ef4444", bg: "#450a0a", type: "add_red" },
+            { id: 3, title: "정화의 빛", color: "#06b6d4", bg: "#083344", type: "convert_blue" },
+            { id: 4, title: "파멸의 물감", color: "#f97316", bg: "#431407", type: "convert_red" },
+            { id: 5, title: "위험 소거", color: "#16a34a", bg: "#052e16", type: "remove_red" },
+            { id: 6, title: "안전 차단", color: "#9333ea", bg: "#3b0764", type: "remove_blue" }
+        ];
+
+        let activeCards = []; // 현재 화면에 제시된 3장의 카드
+
+        // UI 레이아웃 좌표 데이터
+        const startButtons = {
+            single: { x: 250, y: 260, w: 300, h: 60, hover: false, label: "싱글 플레이 (vs AI)" },
+            multi: { x: 250, y: 350, w: 300, h: 60, hover: false, label: "2인용 플레이 (Local)" }
+        };
+
+        const cardsLayout = [
+            { x: 120, y: 220, w: 160, h: 220, scale: 1, hover: 0 },
+            { x: 320, y: 220, w: 160, h: 220, scale: 1, hover: 0 },
+            { x: 520, y: 220, w: 160, h: 220, scale: 1, hover: 0 }
+        ];
+
+        const drawButton = {
+            x: 300,
+            y: 495,
+            w: 200,
+            h: 55,
+            hover: false,
+            pressed: false
+        };
+
+        const restartButton = {
+            x: -999,
+            y: 380,
+            w: 160,
+            h: 50,
+            hover: false
+        };
+
+        // 이펙트 및 애니메이션 제어 변수
+        let redFlashOpacity = 0; 
+        let dualDrawAnim = {
+            active: false,
+            progress: 0,
+            bagShake: 0,
+            p1Ball: { color: 'blue' },
+            p2Ball: { color: 'blue' }
+        };
+
+        let messageLog = "시작 화면에서 모드를 선택해 주세요!";
+        let winner = 0;
+
+        // 마우스 오프셋
+        let mouseX = 0;
+        let mouseY = 0;
+
+        // --- 초기화 및 모드 설정 ---
+        function startGame(vsAi) {
+            isAiMode = vsAi;
+            players[1].name = "Player 1";
+            goBuilt = false; goButtons = [];
+            players[2].name = vsAi ? `AI 컴퓨터 (${curD().label})` : "Player 2";
+            players[1].hp = curD().myHp;
+            players[2].hp = curD().aiHp;
+            
+            currentTurn = 1;
+            selectedCardIndex = -1;
+            isAiThinking = false;
+            currentState = GAME_STATE.PLAYING;
+            
+            // 새 턴이 개시될 때 주머니를 깔끔하게 리셋
+            startNewTurn();
+        }
+
+        // 매번 다르게 색다른 주머니 구성을 무작위로 생성하는 핵심 로직
+        function resetBagRandomly() {
+            // 총 공 개수: 5 ~ 8개 사이
+            const [bMin, bMax] = curD().bag;
+            const totalCount = bMin + Math.floor(Math.random() * (bMax - bMin + 1)); 
+            // 빨간공 개수: 최소 1개에서 최대 (총개수 - 1개) 보장하여 위험과 안전 비율 보존
+            const redCount = Math.floor(Math.random() * (totalCount - 2)) + 1; 
+            const blueCount = totalCount - redCount;
+
+            const baseBag = [];
+            for (let i = 0; i < redCount; i++) baseBag.push('red');
+            for (let i = 0; i < blueCount; i++) baseBag.push('blue');
+
+            // 양쪽 공평하게 동일한 동적 세팅을 분배하되 매 턴 달라지게 만듦
+            players[1].bag = [...baseBag];
+            players[2].bag = [...baseBag];
+
+            return { red: redCount, blue: blueCount };
+        }
+
+        // 배열 무작위 셔플
+        function shuffleArray(array) {
+            for (let i = array.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [array[i], array[j]] = [array[j], array[i]];
+            }
+        }
+
+        // --- 새 턴 프로세스 ---
+        function startNewTurn() {
+            // 핵심 요구사항 1 적용: 매 턴 주머니의 기본 구성을 완전히 무작위로 바꾸어 초기화!
+            const comp = resetBagRandomly();
+            turnDeadline = (isAiMode && currentTurn === 2) ? 0 : Date.now() + (turnMs = curD().ms || TURN_MS);
+
+            generateNewCards();
+
+            if (currentTurn === 1) {
+                messageLog = `새 턴 리셋! 기본 주머니 [🔴빨강 ${comp.red}개 / 🔵파랑 ${comp.blue}개]. 카드를 고르세요.`;
+            } else {
+                if (isAiMode) {
+                    messageLog = `AI 컴퓨터가 분석 중입니다... [기본 주머니: 🔴${comp.red} / 🔵${comp.blue}]`;
+                    triggerAiTurn();
+                } else {
+                    messageLog = `Player 2 차례! 기본 주머니 [🔴빨강 ${comp.red}개 / 🔵파랑 ${comp.blue}개].`;
+                }
+            }
+        }
+
+        // 무작위로 수량(1~4개)이 부여된 카드 3장 제시
+        // 카드 효과 적용 후 (내 위험확률, 상대 위험확률, 유리함=상대-나) 계산
+        function cardOutcome(type, n, red, blue) {
+            let sR = red, sB = blue, oR = red, oB = blue;
+            if (type === 'add_blue') sB += n;
+            else if (type === 'add_red') oR += n;
+            else if (type === 'convert_blue') { const k = Math.min(n, sR); sR -= k; sB += k; }
+            else if (type === 'remove_red') sR -= Math.min(n, sR);
+            else if (type === 'remove_blue') oB -= Math.min(n, oB - 1);
+            else { const k = Math.min(n, oB); oB -= k; oR += k; }
+            const pS = sR / (sR + sB), pO = oR / (oR + oB);
+            return { pS, pO, value: pO - pS };
+        }
+
+        function makeCardData(type, n) {
+            const t = CARD_TEMPLATES.find(c => c.type === type);
+            let title = `${t.title} (+${n})`, desc;
+            if (type === 'add_blue') desc = `내 주머니에\n파란 공 +${n}개 추가`;
+            else if (type === 'add_red') desc = `상대 주머니에\n빨간 공 +${n}개 추가`;
+            else if (type === 'convert_blue') { title = `${t.title} (${n})`; desc = `내 빨간 공 ${n}개를\n파란 공으로 변환`; }
+            else if (type === 'remove_red') { title = `${t.title} (-${n})`; desc = `내 주머니에서\n빨간 공 ${n}개 제거`; }
+            else if (type === 'remove_blue') { title = `${t.title} (-${n})`; desc = `상대 주머니에서\n파란 공 ${n}개 제거`; }
+            else { title = `${t.title} (${n})`; desc = `상대 파란 공 ${n}개를\n빨간 공으로 변환`; }
+            return { id: t.id, type, title, desc, color: t.color, bg: t.bg, count: n };
+        }
+
+        // 서로 다른 종류 3장 + 고민이 필요한 선택지만 생성
+        function generateNewCards() {
+            const bag = players[currentTurn].bag;
+            const red = bag.filter(c => c === 'red').length, blue = bag.length - red;
+            const maxN = curD().cnt;
+            const types = CARD_TEMPLATES.map(c => c.type);
+            let picks = [];
+            for (let t = 0; t < 400; t++) {
+                const pool = [...types]; shuffleArray(pool);
+                picks = pool.slice(0, 3).map(type => {
+                    let m = maxN;
+                    if (type === 'convert_blue' || type === 'remove_red') m = Math.min(m, red);
+                    if (type === 'convert_red' || type === 'remove_blue') m = Math.min(m, blue - 1);
+                    return { type, n: 1 + Math.floor(Math.random() * m) };
+                });
+                const v = picks.map(p => cardOutcome(p.type, p.n, red, blue).value).sort((a, b) => a - b);
+                // 같은 대상 카드 중 '변환'이 '추가'보다 수량이 같거나 많으면 고민 없이 정답이므로 제외
+                const obvious = [['add_blue', 'convert_blue'], ['add_red', 'convert_red']].some(([a, c]) => {
+                    const pa = picks.find(p => p.type === a), pc = picks.find(p => p.type === c);
+                    return pa && pc && pc.n >= pa.n;
+                });
+                const SIDE = { add_blue: 's', convert_blue: 's', remove_red: 's', add_red: 'o', convert_red: 'o', remove_blue: 'o' }, RANK = { add_blue: 0, convert_blue: 1, remove_red: 2, add_red: 0, convert_red: 1, remove_blue: 2 };
+                if (!obvious && !picks.some(a => picks.some(b => a !== b && SIDE[a.type] === SIDE[b.type] && RANK[a.type] > RANK[b.type] && a.n >= b.n)) && v[0] >= 0.04 && v[1] - v[0] >= 0.03 && v[2] - v[1] >= 0.03 && v[2] - v[0] <= 0.3) break;
+            }
+            activeCards = picks.map(p => makeCardData(p.type, p.n));
+            selectedCardIndex = -1;
+        }
+
+        function generateNewCardsLegacy() {
+            activeCards = [];
+            for (let i = 0; i < 3; i++) {
+                const template = CARD_TEMPLATES[Math.floor(Math.random() * CARD_TEMPLATES.length)];
+                const count = Math.floor(Math.random() * 4) + 1; // 1 ~ 4개 설정
+                
+                let desc = "";
+                let titleWithCount = `${template.title} (+${count})`;
+
+                if (template.type === "add_blue") {
+                    desc = `내 주머니에\n파란 공 +${count}개 추가`;
+                } else if (template.type === "add_red") {
+                    desc = `상대 주머니에\n빨간 공 +${count}개 추가`;
+                } else if (template.type === "convert_blue") {
+                    titleWithCount = `${template.title} (정화 ${count})`;
+                    desc = `내 주머니의 빨간 공\n${count}개를 파란 공으로 변환`;
+                } else if (template.type === "convert_red") {
+                    titleWithCount = `${template.title} (타락 ${count})`;
+                    desc = `상대 주머니의 파란 공\n${count}개를 빨간 공으로 변환`;
+                }
+
+                activeCards.push({
+                    id: template.id,
+                    type: template.type,
+                    title: titleWithCount,
+                    desc: desc,
+                    color: template.color,
+                    bg: template.bg,
+                    count: count
+                });
+            }
+            selectedCardIndex = -1;
+        }
+
+        // --- AI 스마트 의사결정 알고리즘 ---
+        function triggerAiTurn() {
+            isAiThinking = true;
+            aiThinkingTimer = Date.now();
+
+            // 1.2초 생각 후 가장 효율성이 뛰어난 카드를 점수화하여 고름
+            setTimeout(() => {
+                if (currentState !== GAME_STATE.PLAYING || currentTurn !== 2) return;
+
+                let bestCardIndex = 0;
+                let highestScore = -999;
+
+                // 3가지 가용한 카드를 시뮬레이션하여 고득점 카드 선택
+                for (let i = 0; i < activeCards.length; i++) {
+                    const card = activeCards[i];
+                    let score = 0;
+
+                    if (card.type === "add_blue") {
+                        const hpFactor = (6 - players[2].hp) * 1.5; 
+                        score = card.count * 8 * hpFactor;
+                    } 
+                    else if (card.type === "add_red") {
+                        score = card.count * 10;
+                    } 
+                    else if (card.type === "convert_blue") {
+                        const redInBag = players[2].bag.filter(c => c === 'red').length;
+                        const realConverts = Math.min(redInBag, card.count);
+                        score = realConverts * 22; 
+                    } 
+                    else if (card.type === "convert_red") {
+                        const blueInBag = players[1].bag.filter(c => c === 'blue').length;
+                        const realConverts = Math.min(blueInBag, card.count);
+                        score = realConverts * 18;
+                    }
+
+                    score += Math.random() * 5; // 난수성을 더해 플레이 다양성 확보
+
+                    if (score > highestScore) {
+                        highestScore = score;
+                        bestCardIndex = i;
+                    }
+                }
+
+                {
+                    const R = players[2].bag.filter(c => c === 'red').length, B = players[2].bag.length - R;
+                    const vals = activeCards.map(c => cardOutcome(c.type, c.count, R, B).value);
+                    let pick = vals.indexOf(Math.max(...vals));
+                    if (Math.random() >= curD().skill) pick = Math.floor(Math.random() * activeCards.length);
+                    selectedCardIndex = pick;
+                }
+                isAiThinking = false;
+                messageLog = `AI 컴퓨터가 "${activeCards[selectedCardIndex].title}" 전략을 기용했습니다!`;
+
+                // 자동으로 동시 드로우 개시
+                setTimeout(() => {
+                    triggerDualDraw();
+                }, 1000);
+
+            }, 1200);
+        }
+
+        // 요구사항 2 핵심: 카드를 선택한 후, 공을 뽑아 소진하기 직전의 시각적 주머니를 반환하는 예측 시뮬레이터
+        function getPreviewBag(playerNum) {
+            // 연출 단계에서는 팝하기 직전 저장해둔 박제 상태(Pre-draw)를 반환하여 헷갈림 방지
+            if (currentState === GAME_STATE.ANIMATING_DRAW) {
+                return playerNum === 1 ? p1PreDrawBag : p2PreDrawBag;
+            }
+
+            let tempBag = [...players[playerNum].bag];
+            if (selectedCardIndex !== -1) {
+                const c = activeCards[selectedCardIndex];
+                const who = c.type === 'remove_red' ? currentTurn : c.type === 'remove_blue' ? (currentTurn === 1 ? 2 : 1) : 0;
+                const col = c.type === 'remove_red' ? 'red' : 'blue';
+                if (who === playerNum) for (let i = 0; i < c.count; i++) { const idx = tempBag.indexOf(col); if (idx !== -1) tempBag.splice(idx, 1); }
+            }
+
+            // 사용자가 카드를 선택한 상황이라면, 드로우를 누르기 전 최종 결과를 가상으로 실시간 렌더링
+            if (selectedCardIndex !== -1) {
+                const card = activeCards[selectedCardIndex];
+                const opponent = currentTurn === 1 ? 2 : 1;
+                const current = currentTurn;
+                const count = card.count;
+
+                if (card.type === "add_blue" && playerNum === current) {
+                    for (let i = 0; i < count; i++) tempBag.push('blue');
+                } else if (card.type === "add_red" && playerNum === opponent) {
+                    for (let i = 0; i < count; i++) tempBag.push('red');
+                } else if (card.type === "convert_blue" && playerNum === current) {
+                    for (let i = 0; i < count; i++) {
+                        const redIndex = tempBag.indexOf('red');
+                        if (redIndex !== -1) tempBag[redIndex] = 'blue';
+                    }
+                } else if (card.type === "convert_red" && playerNum === opponent) {
+                    for (let i = 0; i < count; i++) {
+                        const blueIndex = tempBag.indexOf('blue');
+                        if (blueIndex !== -1) tempBag[blueIndex] = 'red';
+                    }
+                }
+            }
+
+            return tempBag;
+        }
+
+        // --- 카드 효과 임시 적용 ---
+        function applyCardEffect(card) {
+            if (card.type === 'remove_red' || card.type === 'remove_blue') {
+                const who = card.type === 'remove_red' ? currentTurn : (currentTurn === 1 ? 2 : 1);
+                const col = card.type === 'remove_red' ? 'red' : 'blue';
+                for (let i = 0; i < card.count; i++) { const idx = players[who].bag.indexOf(col); if (idx !== -1) players[who].bag.splice(idx, 1); }
+                return;
+            }
+            const opponent = currentTurn === 1 ? 2 : 1;
+            const current = currentTurn;
+            const count = card.count;
+
+            if (card.type === "add_blue") {
+                for (let i = 0; i < count; i++) {
+                    players[current].bag.push('blue');
+                }
+            } else if (card.type === "add_red") {
+                for (let i = 0; i < count; i++) {
+                    players[opponent].bag.push('red');
+                }
+            } else if (card.type === "convert_blue") {
+                for (let i = 0; i < count; i++) {
+                    const redIndex = players[current].bag.indexOf('red');
+                    if (redIndex !== -1) players[current].bag[redIndex] = 'blue';
+                }
+            } else if (card.type === "convert_red") {
+                for (let i = 0; i < count; i++) {
+                    const blueIndex = players[opponent].bag.indexOf('blue');
+                    if (blueIndex !== -1) players[opponent].bag[blueIndex] = 'red';
+                }
+            }
+        }
+
+        // --- 공 동시에 뽑기 (Dual Draw) ---
+        function triggerDualDraw() {
+            if (selectedCardIndex === -1) {
+                messageLog = "먼저 사용할 카드를 선택해 주세요!";
+                return;
+            }
+
+            // 1. 카드 임시 버프 반영
+            const card = activeCards[selectedCardIndex];
+            applyCardEffect(card);
+
+            // 2. [요구사항 2] 공 뽑기 직전 상황의 주머니 내용물을 그대로 이미지에 고정하기 위해 버퍼 백업!
+            p1PreDrawBag = [...players[1].bag];
+            p2PreDrawBag = [...players[2].bag];
+
+            // 3. 동시 뽑기 연출 개시
+            currentState = GAME_STATE.ANIMATING_DRAW;
+            dualDrawAnim.active = true;
+            dualDrawAnim.progress = 0;
+            dualDrawAnim.bagShake = 15;
+
+            // Player 1 드로우 준비
+            shuffleArray(players[1].bag);
+            const p1DrawnColor = players[1].bag.pop() || 'blue';
+            dualDrawAnim.p1Ball.color = p1DrawnColor;
+
+            // Player 2 드로우 준비
+            shuffleArray(players[2].bag);
+            const p2DrawnColor = players[2].bag.pop() || 'blue';
+            dualDrawAnim.p2Ball.color = p2DrawnColor;
+
+            // 공 궤적 연출 후 결과 정산
+            setTimeout(() => {
+                resolveDualDrawResult(p1DrawnColor, p2DrawnColor);
+            }, 1000);
+        }
+
+        // 드로우 최종 피해 적용 및 라이프 판정
+        function resolveDualDrawResult(p1Color, p2Color) {
+            let p1Damage = p1Color === 'red' ? 1 : 0;
+            let p2Damage = p2Color === 'red' ? 1 : 0;
+
+            players[1].hp -= p1Damage;
+            players[2].hp -= p2Damage;
+
+            if (p1Damage > 0 || p2Damage > 0) {
+                redFlashOpacity = 0.6;
+            }
+
+            let resultMsg = "";
+            if (p1Damage > 0 && p2Damage > 0) {
+                resultMsg = "양쪽 다 위험한 빨간 공을 당첨시켜 체력이 동시에 1 깎였습니다!";
+            } else if (p1Damage > 0) {
+                resultMsg = `${players[1].name}이 빨간 공 폭탄을 밟았습니다! (체력 -1)`;
+            } else if (p2Damage > 0) {
+                resultMsg = `${players[2].name}이 빨간 공 폭탄을 밟았습니다! (체력 -1)`;
+            } else {
+                resultMsg = "둘 다 무사히 파란 공을 꺼내 위기를 넘겼습니다!";
+            }
+            messageLog = resultMsg;
+
+            // 게임 종결 조건 체크
+            if (players[1].hp <= 0 && players[2].hp <= 0) {
+                winner = "draw";
+                currentState = GAME_STATE.GAME_OVER;
+                return;
+            } else if (players[1].hp <= 0) {
+                winner = 2;
+                currentState = GAME_STATE.GAME_OVER;
+                return;
+            } else if (players[2].hp <= 0) {
+                winner = 1;
+                currentState = GAME_STATE.GAME_OVER;
+                return;
+            }
+
+            // 생존 시 다음 교대 준비
+            setTimeout(() => {
+                currentTurn = currentTurn === 1 ? 2 : 1;
+                currentState = GAME_STATE.PLAYING;
+                startNewTurn(); // 다음 라운드를 시작할 때 완전 새로운 주머니로 리셋!
+            }, 1600);
+        }
+
+
+        // --- UI 그리기 핵심 렌더러 함수군 ---
+
+        function drawRoundRect(x, y, w, h, r, fillColor, strokeColor = null, lineWidth = 1) {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.lineTo(x + w - r, y);
+            ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+            ctx.lineTo(x + w, y + h - r);
+            ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+            ctx.lineTo(x + r, y + h);
+            ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+            ctx.lineTo(x, y + r);
+            ctx.quadraticCurveTo(x, y, x + r, y);
+            ctx.closePath();
+            if (fillColor) {
+                ctx.fillStyle = fillColor;
+                ctx.fill();
+            }
+            if (strokeColor) {
+                ctx.strokeStyle = strokeColor;
+                ctx.lineWidth = lineWidth;
+                ctx.stroke();
+            }
+        }
+
+        function drawBagIcon(x, y, shake, label) {
+            ctx.save();
+            ctx.translate(x + (Math.sin(Date.now() * 0.05) * shake), y);
+            
+            ctx.fillStyle = '#b45309';
+            drawRoundRect(-15, -35, 30, 12, 4, '#b45309');
+            
+            ctx.beginPath();
+            ctx.moveTo(-15, -25);
+            ctx.bezierCurveTo(-35, -25, -45, 15, -35, 30);
+            ctx.bezierCurveTo(-25, 45, 25, 45, 35, 30);
+            ctx.bezierCurveTo(45, 15, 35, -25, 15, -25);
+            ctx.closePath();
+            
+            let bagGrad = ctx.createRadialGradient(-5, 0, 5, 0, 10, 45);
+            bagGrad.addColorStop(0, '#d97706');
+            bagGrad.addColorStop(1, '#78350f');
+            ctx.fillStyle = bagGrad;
+            ctx.fill();
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 11px Arial';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, 0, 8);
+
+            ctx.restore();
+        }
+
+        function drawBagContents(x, y, w, h, bagItems) {
+            drawRoundRect(x, y, w, h, 8, 'rgba(30, 41, 59, 0.7)', '#475569', 1.5);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '9px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText("공 뽑기 대기 확률 상태", x + w / 2, y - 6);
+
+            const paddingX = 14;
+            const paddingY = 14;
+            const ballRadius = 6;
+            const spacing = 16;
+            
+            let currentX = x + paddingX;
+            let currentY = y + paddingY;
+
+            for (let i = 0; i < bagItems.length; i++) {
+                const color = bagItems[i];
+
+                ctx.save();
+                ctx.translate(currentX, currentY);
+
+                ctx.beginPath();
+                ctx.arc(0, 0, ballRadius, 0, Math.PI * 2);
+
+                let ballGrad = ctx.createRadialGradient(-ballRadius * 0.3, -ballRadius * 0.3, ballRadius * 0.1, 0, 0, ballRadius);
+                if (color === 'red') {
+                    ballGrad.addColorStop(0, '#fca5a5');
+                    ballGrad.addColorStop(0.3, '#ef4444');
+                    ballGrad.addColorStop(1, '#7f1d1d');
+                } else {
+                    ballGrad.addColorStop(0, '#93c5fd');
+                    ballGrad.addColorStop(0.3, '#3b82f6');
+                    ballGrad.addColorStop(1, '#1e3a8a');
+                }
+                ctx.fillStyle = ballGrad;
+                ctx.fill();
+
+                ctx.beginPath();
+                ctx.arc(-ballRadius * 0.3, -ballRadius * 0.3, ballRadius * 0.25, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(255,255,255,0.4)';
+                ctx.fill();
+
+                ctx.restore();
+
+                currentX += spacing;
+                if (currentX > (x + w - paddingX)) {
+                    currentX = x + paddingX;
+                    currentY += spacing;
+                }
+            }
+        }
+
+        function drawHearts(x, y, hp, maxHp = 5) {
+            const heartSpacing = 24;
+            for (let i = 0; i < maxHp; i++) {
+                const hx = x + i * heartSpacing;
+                const hy = y;
+                
+                ctx.save();
+                ctx.translate(hx, hy);
+                
+                if (i < hp) {
+                    ctx.fillStyle = '#ef4444';
+                    ctx.beginPath();
+                    ctx.moveTo(0, -2);
+                    ctx.bezierCurveTo(-6, -9, -12, -4, -12, 2);
+                    ctx.bezierCurveTo(-12, 8, -4, 12, 0, 16);
+                    ctx.bezierCurveTo(4, 12, 12, 8, 12, 2);
+                    ctx.bezierCurveTo(12, -4, 6, -9, 0, -2);
+                    ctx.fill();
+                    
+                    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+                    ctx.beginPath();
+                    ctx.arc(-4, -2, 2, 0, Math.PI * 2);
+                    ctx.fill();
+                } else {
+                    ctx.strokeStyle = '#475569';
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.moveTo(0, -2);
+                    ctx.bezierCurveTo(-6, -9, -12, -4, -12, 2);
+                    ctx.bezierCurveTo(-12, 8, -4, 12, 0, 16);
+                    ctx.bezierCurveTo(4, 12, 12, 8, 12, 2);
+                    ctx.bezierCurveTo(12, -4, 6, -9, 0, -2);
+                    ctx.stroke();
+                }
+                ctx.restore();
+            }
+        }
+
+        function drawFlyingBall(x, y, color, scale, progress) {
+            ctx.save();
+            ctx.translate(x, y);
+
+            ctx.beginPath();
+            ctx.arc(3, 3, scale, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(0,0,0,0.4)';
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(0, 0, scale, 0, Math.PI * 2);
+            let ballGrad = ctx.createRadialGradient(-scale * 0.3, -scale * 0.3, scale * 0.1, 0, 0, scale);
+            if (color === 'red') {
+                ballGrad.addColorStop(0, '#fca5a5');
+                ballGrad.addColorStop(0.3, '#ef4444');
+                ballGrad.addColorStop(1, '#7f1d1d');
+            } else {
+                ballGrad.addColorStop(0, '#93c5fd');
+                ballGrad.addColorStop(0.3, '#3b82f6');
+                ballGrad.addColorStop(1, '#1e3a8a');
+            }
+            ctx.fillStyle = ballGrad;
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(-scale * 0.3, -scale * 0.3, scale * 0.25, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255,255,255,0.4)';
+            ctx.fill();
+
+            if (progress > 0.6) {
+                ctx.fillStyle = '#ffffff';
+                ctx.font = `bold ${Math.floor(scale * 0.45)}px Arial`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.shadowColor = 'rgba(0,0,0,0.8)';
+                ctx.shadowBlur = 4;
+                ctx.fillText(color === 'red' ? "위험!" : "안전", 0, 0);
+                ctx.shadowBlur = 0;
+            }
+
+            ctx.restore();
+        }
+
+
+        // --- 메인 그리기 루프 ---
+        function draw() {
+            let bgGrad = ctx.createLinearGradient(0, 0, 0, 600);
+            bgGrad.addColorStop(0, '#6366f1');
+            bgGrad.addColorStop(1, '#3730a3');
+            ctx.fillStyle = bgGrad;
+            ctx.fillRect(0, 0, 800, 600);
+
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.07)';
+            ctx.lineWidth = 1;
+            for (let i = 0; i < 800; i += 40) {
+                ctx.beginPath();
+                ctx.moveTo(i, 0);
+                ctx.lineTo(i, 600);
+                ctx.stroke();
+            }
+            for (let j = 0; j < 600; j += 40) {
+                ctx.beginPath();
+                ctx.moveTo(0, j);
+                ctx.lineTo(800, j);
+                ctx.stroke();
+            }
+
+            // --- [1] 시작 화면 상태 ---
+            if (currentState === GAME_STATE.START_SCREEN) {
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+
+                ctx.font = 'bold 44px Arial';
+                ctx.fillStyle = '#38bdf8';
+                ctx.fillStyle = '#ffffff'; ctx.fillText("확률의 주머니", 400, 110);
+                ctx.font = '16px Arial';
+                ctx.fillStyle = '#64748b';
+                ctx.font = 'bold 24px Arial'; ctx.fillStyle = '#fde047'; ctx.fillText("PROBABILITY BAG", 400, 155);
+
+                drawRoundRect(150, 440, 500, 110, 12, 'rgba(30, 41, 59, 0.6)', '#334155', 1);
+                ctx.font = 'bold 13px Arial';
+                ctx.fillStyle = '#e2e8f0';
+                ctx.fillText("★ 게임 룰 설명 ★", 400, 465);
+                ctx.font = '12px Arial';
+                ctx.fillStyle = '#94a3b8';
+                ctx.fillText("1. 매 턴마다 기본 주머니 비율이 극적으로 새로 리셋됩니다.", 400, 490);
+                ctx.fillText("2. 플레이어는 고른 카드로 자신/상대의 주머니 속 비율을 '드로우 전'에 비틉니다.", 400, 510);
+                ctx.fillText("3. '공 뽑기' 시 양쪽이 동시 드로우하며, 빨간 공을 뽑은 자는 HP가 1 감소합니다.", 400, 530);
+
+                const modes = ['single', 'multi'];
+                modes.forEach(mode => {
+                    const btn = startButtons[mode];
+                    let btnBg = 'rgba(30, 41, 59, 0.8)';
+                    let btnStroke = '#334155';
+                    let txtColor = '#cbd5e1';
+
+                    if (btn.hover) {
+                        btnBg = mode === 'single' ? '#0369a1' : '#047857';
+                        btnStroke = mode === 'single' ? '#38bdf8' : '#10b981';
+                        txtColor = '#ffffff';
+                    }
+
+                    drawRoundRect(btn.x, btn.y, btn.w, btn.h, 12, btnBg, btnStroke, 2);
+                    ctx.fillStyle = txtColor;
+                    ctx.font = 'bold 18px Arial';
+                    ctx.fillText(btn.label, btn.x + btn.w/2, btn.y + btn.h/2);
+                });
+            }
+
+            // --- [2] 게임 진행 중 상태 ---
+            else if (currentState === GAME_STATE.PLAYING || currentState === GAME_STATE.ANIMATING_DRAW) {
+                // 상단 UI: Player 1 (왼쪽)
+                const p1Color = currentTurn === 1 ? '#38bdf8' : '#64748b';
+                drawRoundRect(20, 20, 280, 115, 12, 'rgba(255, 255, 255, 0.18)', p1Color, currentTurn === 1 ? 2 : 1);
+                ctx.fillStyle = '#f8fafc';
+                ctx.font = 'bold 16px Arial';
+                ctx.textAlign = 'left';
+                ctx.fillText(players[1].name, 35, 45);
+                drawHearts(35, 65, players[1].hp, curD().myHp);
+
+                // 요구사항 2 적용: getPreviewBag 함수로 드로우 전 시뮬레이션 상태 렌더링
+                const p1VisualBag = getPreviewBag(1);
+                drawBagContents(145, 38, 140, 85, p1VisualBag);
+
+                const p1RedCount = p1VisualBag.filter(c => c === 'red').length;
+                const p1BlueCount = p1VisualBag.filter(c => c === 'blue').length;
+                ctx.fillStyle = '#ef4444';
+                ctx.font = '11px Arial';
+                ctx.textAlign = 'left';
+                drawRoundRect(35, 87, 100, 20, 10, '#dc2626'); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px Arial'; ctx.textAlign = 'center'; ctx.fillText(`위험 🔴 ${p1RedCount}`, 85, 98);
+                ctx.fillStyle = '#3b82f6';
+                drawRoundRect(35, 109, 100, 20, 10, '#2563eb'); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px Arial'; ctx.textAlign = 'center'; ctx.fillText(`안전 🔵 ${p1BlueCount}`, 85, 120);
+
+                // 상단 UI: Player 2 / AI (오른쪽)
+                const p2Color = currentTurn === 2 ? '#f43f5e' : '#64748b';
+                drawRoundRect(500, 20, 280, 115, 12, 'rgba(255, 255, 255, 0.18)', p2Color, currentTurn === 2 ? 2 : 1);
+                ctx.fillStyle = '#f8fafc';
+                ctx.font = 'bold 16px Arial';
+                ctx.textAlign = 'right';
+                ctx.fillText(players[2].name, 765, 45);
+                drawHearts(765 - ((curD().aiHp - 1) * 24), 65, players[2].hp, curD().aiHp);
+
+                // 요구사항 2 적용: getPreviewBag 함수로 드로우 전 시뮬레이션 상태 렌더링
+                const p2VisualBag = getPreviewBag(2);
+                drawBagContents(515, 38, 140, 85, p2VisualBag);
+
+                const p2RedCount = p2VisualBag.filter(c => c === 'red').length;
+                const p2BlueCount = p2VisualBag.filter(c => c === 'blue').length;
+                ctx.fillStyle = '#ef4444';
+                ctx.font = '11px Arial';
+                ctx.textAlign = 'right';
+                drawRoundRect(665, 87, 100, 20, 10, '#dc2626'); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px Arial'; ctx.textAlign = 'center'; ctx.fillText(`${p2RedCount} 🔴 위험`, 715, 98);
+                ctx.fillStyle = '#3b82f6';
+                drawRoundRect(665, 109, 100, 20, 10, '#2563eb'); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px Arial'; ctx.textAlign = 'center'; ctx.fillText(`${p2BlueCount} 🔵 안전`, 715, 120);
+
+                // 안내창
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                drawRoundRect(240, 150, 320, 42, 21, 'rgba(255, 255, 255, 0.22)', '#ffffff', 1.5);
+
+                ctx.font = 'bold 14px Arial';
+                if (currentTurn === 1) {
+                    ctx.fillStyle = '#38bdf8';
+                    ctx.fillText(`★ ${players[1].name}의 카드 드래프트 차례 ★`, 400, 171);
+                } else {
+                    ctx.fillStyle = '#f43f5e';
+                    ctx.fillText(`★ ${players[2].name}의 카드 드래프트 차례 ★`, 400, 171);
+                }
+
+                // 중앙 카드 목록
+                if (currentState === GAME_STATE.PLAYING) {
+                    for (let i = 0; i < 3; i++) {
+                        const layout = cardsLayout[i];
+                        const card = activeCards[i];
+                        if (!card) continue;
+
+                        const isHovered = mouseX >= layout.x && mouseX <= layout.x + layout.w &&
+                                          mouseY >= layout.y && mouseY <= layout.y + layout.h;
+                        
+                        if (isHovered && !(isAiMode && currentTurn === 2)) {
+                            layout.hover += (1 - layout.hover) * 0.15;
+                        } else {
+                            layout.hover += (0 - layout.hover) * 0.15;
+                        }
+
+                        const hoverYOffset = layout.hover * 15;
+                        const isSelected = (selectedCardIndex === i);
+
+                        ctx.save();
+                        ctx.translate(layout.x + layout.w/2, layout.y + layout.h/2 - hoverYOffset);
+                        
+                        const currentScale = 1 + (layout.hover * 0.03) + (isSelected ? 0.05 : 0);
+                        ctx.scale(currentScale, currentScale);
+
+                        let strokeCol = '#334155';
+                        let lineWidth = 1.5;
+                        if (isSelected) {
+                            strokeCol = '#f59e0b';
+                            lineWidth = 4;
+                        } else if (isHovered && !(isAiMode && currentTurn === 2)) {
+                            strokeCol = '#94a3b8';
+                            lineWidth = 2.5;
+                        }
+
+                        drawRoundRect(-layout.w/2, -layout.h/2, layout.w, layout.h, 12, '#ffffff', strokeCol, lineWidth);
+                        drawRoundRect(-layout.w/2 + 6, -layout.h/2 + 6, layout.w - 12, 35, 6, card.color);
+
+                        ctx.fillStyle = '#ffffff';
+                        ctx.font = 'bold 13px Arial';
+                        ctx.textAlign = 'center';
+                        ctx.fillText(card.title, 0, -layout.h/2 + 23);
+
+                        ctx.beginPath();
+                        ctx.arc(0, -10, 22, 0, Math.PI * 2);
+                        ctx.fillStyle = '#eef2ff';
+                        ctx.fill();
+                        ctx.strokeStyle = card.color;
+                        ctx.lineWidth = 1.5;
+                        ctx.stroke();
+
+                        ctx.font = '18px Arial';
+                        if (card.type === 'remove_red') ctx.fillText('🔴✖', 0, -10);
+                        else if (card.type === 'remove_blue') ctx.fillText('🔵✖', 0, -10);
+                        if (card.type === "add_blue") {
+                            ctx.fillStyle = '#3b82f6';
+                            ctx.fillText(`🔵x${card.count}`, 0, -10);
+                        } else if (card.type === "add_red") {
+                            ctx.fillStyle = '#ef4444';
+                            ctx.fillText(`🔴x${card.count}`, 0, -10);
+                        } else if (card.type === "convert_blue") {
+                            ctx.fillStyle = '#06b6d4';
+                            ctx.fillText(`🔴➡️🔵`, 0, -10);
+                        } else if (card.type === "convert_red") {
+                            ctx.fillStyle = '#f97316';
+                            ctx.fillText(`🔵➡️🔴`, 0, -10);
+                        }
+
+                        ctx.fillStyle = '#cbd5e1';
+                        ctx.fillStyle = '#1e293b'; ctx.font = 'bold 12px Arial';
+                        const lines = card.desc.split('\n');
+                        ctx.fillText(lines[0], 0, 45);
+                        if (lines[1]) {
+                            ctx.fillText(lines[1], 0, 63);
+                        }
+
+                        if (isSelected) {
+                            drawRoundRect(-45, 82, 90, 22, 11, '#f59e0b');
+                            ctx.fillStyle = '#0f172a';
+                            ctx.font = 'bold 11px Arial';
+                            ctx.fillText("선택됨", 0, 93);
+                        } else {
+                            ctx.fillStyle = '#475569';
+                            ctx.font = '11px Arial';
+                            ctx.fillText("선택 가능", 0, 93);
+                        }
+
+                        ctx.restore();
+                    }
+                }
+
+                if (isAiThinking) {
+                    ctx.fillStyle = 'rgba(15, 23, 42, 0.4)';
+                    ctx.fillRect(80, 200, 640, 250);
+
+                    drawRoundRect(250, 280, 300, 60, 10, '#1e293b', '#ef4444', 1.5);
+                    ctx.fillStyle = '#f8fafc';
+                    ctx.font = 'bold 15px Arial';
+                    ctx.textAlign = 'center';
+                    
+                    const dotsCount = Math.floor((Date.now() / 250) % 4);
+                    let dotsStr = ".".repeat(dotsCount);
+                    ctx.fillText("AI 컴퓨터가 계산 예측 중" + dotsStr, 400, 310);
+                }
+
+                ctx.fillStyle = '#cbd5e1';
+                ctx.font = '14px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillStyle = '#ffffff'; ctx.font = 'bold 15px Arial'; ctx.fillText(messageLog, 400, 465);
+
+                if (currentState === GAME_STATE.PLAYING || currentState === GAME_STATE.ANIMATING_DRAW) {
+                    const btn = drawButton;
+                    const isUserTurn = !isAiThinking && !(isAiMode && currentTurn === 2);
+                    const canDraw = selectedCardIndex !== -1 && currentState === GAME_STATE.PLAYING && isUserTurn;
+                    
+                    let btnBg = '#1e293b';
+                    let btnStroke = '#475569';
+                    let btnTextCol = '#64748b';
+
+                    if (canDraw) {
+                        if (btn.pressed) {
+                            btnBg = '#0284c7';
+                            btnStroke = '#38bdf8';
+                            btnTextCol = '#ffffff';
+                        } else if (btn.hover) {
+                            btnBg = '#0369a1';
+                            btnStroke = '#38bdf8';
+                            btnTextCol = '#ffffff';
+                        } else {
+                            btnBg = '#075985';
+                            btnStroke = '#0ea5e9';
+                            btnTextCol = '#e0f2fe';
+                        }
+                    }
+
+                    drawRoundRect(btn.x, btn.y, btn.w, btn.h, 12, btnBg, btnStroke, 2);
+                    ctx.fillStyle = btnTextCol;
+                    ctx.font = 'bold 15px Arial';
+                    ctx.textAlign = 'center';
+                    ctx.fillText("동시 공 뽑기 (Dual Draw)", btn.x + btn.w/2, btn.y + btn.h/2);
+
+                    if (!canDraw && currentState === GAME_STATE.PLAYING && isUserTurn) {
+                        ctx.fillStyle = '#475569';
+                        ctx.font = '11px Arial';
+                        ctx.fillStyle = '#e0e7ff'; ctx.fillText("위에서 카드를 한 장 클릭하여 장착하세요!", btn.x + btn.w/2, btn.y + btn.h + 12);
+                    }
+                }
+
+                if (redFlashOpacity > 0) {
+                    ctx.fillStyle = `rgba(239, 68, 68, ${redFlashOpacity})`;
+                    ctx.fillRect(0, 0, 800, 600);
+                    redFlashOpacity -= 0.02;
+                }
+
+                if (currentState === GAME_STATE.ANIMATING_DRAW && dualDrawAnim.active) {
+                    dualDrawAnim.progress += 0.018;
+
+                    if (dualDrawAnim.bagShake > 0) {
+                        dualDrawAnim.bagShake -= 0.25;
+                    }
+
+                    drawBagIcon(250, 330, dualDrawAnim.bagShake, `${players[1].name} 주머니`);
+                    drawBagIcon(550, 330, dualDrawAnim.bagShake, `${players[2].name} 주머니`);
+
+                    const progress = dualDrawAnim.progress;
+                    if (progress > 0.3) {
+                        const ballProgress = (progress - 0.3) / 0.7;
+                        const ballY = 320 - Math.sin(ballProgress * Math.PI) * 120;
+                        const ballScale = Math.min(ballProgress * 3.5, 1) * 35;
+
+                        drawFlyingBall(250, ballY, dualDrawAnim.p1Ball.color, ballScale, ballProgress);
+                        drawFlyingBall(550, ballY, dualDrawAnim.p2Ball.color, ballScale, ballProgress);
+                    }
+
+                    if (progress >= 1.2) {
+                        dualDrawAnim.active = false;
+                    }
+                }
+            }
+
+            // --- [3] GAME OVER 화면 ---
+            else if (currentState === GAME_STATE.GAME_OVER) {
+                ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+                ctx.fillRect(0, 0, 800, 600);
+
+                drawRoundRect(200, 140, 400, 340, 16, '#1e293b', '#475569', 2);
+
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+
+                ctx.font = '55px Arial';
+                ctx.fillText("🏆", 400, 200);
+
+                ctx.font = 'bold 30px Arial';
+                if (winner === "draw") {
+                    ctx.fillStyle = '#e2e8f0';
+                    ctx.fillText("무승부! (Tie Game)", 400, 265);
+                } else {
+                    const winName = winner === 1 ? players[1].name : players[2].name;
+                    ctx.fillStyle = winner === 1 ? '#38bdf8' : '#f43f5e';
+                    ctx.fillText(`${winName} 승리!`, 400, 265);
+                }
+
+                ctx.fillStyle = '#94a3b8';
+                ctx.font = '14.5px Arial';
+                ctx.fillText(`Player 1 최종 HP: ${players[1].hp}  /  ${players[2].name} 최종 HP: ${players[2].hp}`, 400, 310);
+                ctx.fillText("운명을 설계하는 짜릿한 사투였습니다!", 400, 335);
+
+                const btn = restartButton;
+                let btnBg = '#0f172a';
+                let btnStroke = '#334155';
+                let txtColor = '#94a3b8';
+
+                if (btn.hover) {
+                    btnBg = '#10b981';
+                    btnStroke = '#34d399';
+                    txtColor = '#ffffff';
+                }
+
+                drawRoundRect(btn.x, btn.y, btn.w, btn.h, 10, btnBg, btnStroke, 1.5);
+                
+                ctx.fillStyle = txtColor;
+                ctx.font = 'bold 15px Arial';
+                ctx.fillText("메인 화면으로", btn.x + btn.w/2, btn.y + btn.h/2);
+            }
+
+            requestAnimationFrame(draw);
+        }
+
+
+        // --- 좌표 및 물리 터치 감지 이벤트 핸들러 ---
+
+        function getMousePos(canvas, evt) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: (evt.clientX - rect.left) / (rect.right - rect.left) * canvas.width,
+                y: (evt.clientY - rect.top) / (rect.bottom - rect.top) * canvas.height
+            };
+        }
+
+        canvas.addEventListener('mousemove', function(evt) {
+            const pos = getMousePos(canvas, evt);
+            mouseX = pos.x;
+            mouseY = pos.y;
+
+            if (currentState === GAME_STATE.START_SCREEN) {
+                let hoverAny = false;
+                const modes = ['single', 'multi'];
+                modes.forEach(mode => {
+                    const btn = startButtons[mode];
+                    if (mouseX >= btn.x && mouseX <= btn.x + btn.w &&
+                        mouseY >= btn.y && mouseY <= btn.y + btn.h) {
+                        btn.hover = true;
+                        hoverAny = true;
+                    } else {
+                        btn.hover = false;
+                    }
+                });
+                canvas.style.cursor = hoverAny ? 'pointer' : 'default';
+            }
+
+            else if (currentState === GAME_STATE.PLAYING) {
+                const isUserTurn = !isAiThinking && !(isAiMode && currentTurn === 2);
+                let hoverAny = false;
+
+                if (isUserTurn) {
+                    for (let i = 0; i < 3; i++) {
+                        const layout = cardsLayout[i];
+                        if (mouseX >= layout.x && mouseX <= layout.x + layout.w &&
+                            mouseY >= layout.y && mouseY <= layout.y + layout.h) {
+                            hoverAny = true;
+                        }
+                    }
+                }
+
+                const btn = drawButton;
+                if (mouseX >= btn.x && mouseX <= btn.x + btn.w &&
+                    mouseY >= btn.y && mouseY <= btn.y + btn.h) {
+                    btn.hover = true;
+                    if (isUserTurn && selectedCardIndex !== -1) hoverAny = true;
+                } else {
+                    btn.hover = false;
+                }
+
+                canvas.style.cursor = hoverAny ? 'pointer' : 'default';
+            }
+
+            else if (currentState === GAME_STATE.GAME_OVER) {
+                const btn = restartButton;
+                if (mouseX >= btn.x && mouseX <= btn.x + btn.w &&
+                    mouseY >= btn.y && mouseY <= btn.y + btn.h) {
+                    btn.hover = true;
+                    canvas.style.cursor = 'pointer';
+                } else {
+                    btn.hover = false;
+                    canvas.style.cursor = 'default';
+                }
+            } else {
+                canvas.style.cursor = 'default';
+            }
+        });
+
+        canvas.addEventListener('mousedown', function(evt) {
+            const pos = getMousePos(canvas, evt);
+            if (currentState === GAME_STATE.PLAYING) {
+                const btn = drawButton;
+                if (pos.x >= btn.x && pos.x <= btn.x + btn.w &&
+                    pos.y >= btn.y && pos.y <= btn.y + btn.h) {
+                    btn.pressed = true;
+                }
+            }
+        });
+
+        canvas.addEventListener('mouseup', function(evt) {
+            const pos = getMousePos(canvas, evt);
+            drawButton.pressed = false;
+
+            if (currentState === GAME_STATE.START_SCREEN) {
+                const modes = ['single', 'multi'];
+                modes.forEach(mode => {
+                    const btn = startButtons[mode];
+                    if (pos.x >= btn.x && pos.x <= btn.x + btn.w &&
+                        pos.y >= btn.y && pos.y <= btn.y + btn.h) {
+                        if (mode === 'single') currentState = GAME_STATE.DIFFICULTY_SELECT; else if (unlocked(3)) { currentState = 'NET_MENU'; netScreen = 'menu'; netMsg = ''; netLoadMine(); }
+                    }
+                });
+            }
+
+            else if (currentState === GAME_STATE.PLAYING) {
+                const isUserTurn = !isAiThinking && !(isAiMode && currentTurn === 2);
+                
+                if (isUserTurn) {
+                    for (let i = 0; i < 3; i++) {
+                        const layout = cardsLayout[i];
+                        if (pos.x >= layout.x && pos.x <= layout.x + layout.w &&
+                            pos.y >= layout.y && pos.y <= layout.y + layout.h) {
+                            selectedCardIndex = i;
+                            messageLog = `"${activeCards[i].title}" 카드를 장착하셨습니다. '동시 공 뽑기'를 눌러 승부하세요!`;
+                            return;
+                        }
+                    }
+
+                    const btn = drawButton;
+                    if (pos.x >= btn.x && pos.x <= btn.x + btn.w &&
+                        pos.y >= btn.y && pos.y <= btn.y + btn.h) {
+                        triggerDualDraw();
+                    }
+                }
+            }
+
+            else if (currentState === GAME_STATE.GAME_OVER) {
+                const rBtn = restartButton;
+                if (pos.x >= rBtn.x && pos.x <= rBtn.x + rBtn.w &&
+                    pos.y >= rBtn.y && pos.y <= rBtn.y + rBtn.h) {
+                    currentState = GAME_STATE.START_SCREEN;
+                    messageLog = "모드를 새롭게 선택해 주세요!";
+                }
+            }
+        });
+
+        canvas.addEventListener('touchstart', function(evt) {
+            evt.preventDefault();
+            const touch = evt.touches[0];
+            const mouseEvent = new MouseEvent("mousedown", {
+                clientX: touch.clientX,
+                clientY: touch.clientY
+            });
+            canvas.dispatchEvent(mouseEvent);
+        }, { passive: false });
+
+        canvas.addEventListener('touchend', function(evt) {
+            evt.preventDefault();
+            const touch = evt.changedTouches[0];
+            const mouseEvent = new MouseEvent("mouseup", {
+                clientX: touch.clientX,
+                clientY: touch.clientY
+            });
+            canvas.dispatchEvent(mouseEvent);
+        }, { passive: false });
+
+
+        // --- 난이도 선택 / 결과 화면 ---
+        function buildGo() {
+            goBuilt = true; if (netMode) finishNet();
+            const win = isAiMode && winner === 1;
+            if (win) { cleared[difficulty] = true; try { localStorage.setItem('pbag_cleared', JSON.stringify(cleared)); } catch (e) {} }
+            const mk = (id, label, x) => ({ id, label, x, y: 410, w: 170, h: 50, hover: false });
+            goButtons = [mk('menu', '메인 화면으로', isAiMode ? 215 : 315)];
+            if (isAiMode) goButtons.push(win && difficulty < 4 ? mk('next', '다음 단계 ▶', 415) : mk('retry', '다시 도전', 415));
+        }
+
+        function drawExtras() {
+            if (currentState === GAME_STATE.START_SCREEN) {
+                ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                if (!unlocked(3)) {
+                    drawRoundRect(250, 350, 300, 60, 12, 'rgba(30,27,75,0.9)', '#64748b', 1.5);
+                    ctx.fillStyle = '#e0e7ff'; ctx.font = 'bold 15px Arial'; ctx.fillText('🔒 싱글 하·중 클리어 시 오픈', 400, 380);
+                }
+                drawRoundRect(qrBtn.x, qrBtn.y, qrBtn.w, qrBtn.h, 10, 'rgba(255,255,255,0.2)', '#ffffff', 1.5);
+                ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px Arial'; ctx.fillText('📱 QR 초대', qrBtn.x + qrBtn.w / 2, qrBtn.y + qrBtn.h / 2);
+                if (showQR) {
+                    ctx.fillStyle = 'rgba(15,23,42,0.88)'; ctx.fillRect(0, 0, 800, 600);
+                    drawRoundRect(220, 70, 360, 450, 16, '#ffffff');
+                    ctx.fillStyle = '#1e1b4b'; ctx.font = 'bold 22px Arial'; ctx.fillText('📱 QR로 입장하기', 400, 110);
+                    if (typeof qrcode === 'function') {
+                        const q = qrcode(0, 'M'); q.addData(SHARE_URL); q.make();
+                        const n = q.getModuleCount(), s = Math.floor(290 / n), o = 400 - n * s / 2;
+                        ctx.fillStyle = '#000000';
+                        for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) ctx.fillRect(o + c * s, 150 + r * s, s, s);
+                    } else { ctx.fillStyle = '#64748b'; ctx.font = '14px Arial'; ctx.fillText('QR을 불러오지 못했어요. 아래 주소를 이용해 주세요.', 400, 280); }
+                    ctx.fillStyle = '#334155'; ctx.font = '11px Arial'; ctx.fillText(SHARE_URL, 400, 470);
+                    ctx.fillStyle = '#64748b'; ctx.font = '13px Arial'; ctx.fillText('아무 곳이나 누르면 닫히어요', 400, 497);
+                }
+            }
+            if (inGameNow()) {
+                const k = gameBack, armed = Date.now() < leaveUntil;
+                drawRoundRect(k.x, k.y, k.w, k.h, 8, armed ? '#ef4444' : 'rgba(255,255,255,0.2)', '#ffffff', 1.5);
+                ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 13px Arial';
+                ctx.fillText(armed ? '한 번 더 누르면 나가요' : '← 메인으로', k.x + k.w / 2, k.y + k.h / 2);
+            }
+            if (currentState !== GAME_STATE.PLAYING || isAiThinking) turnDeadline = 0;
+            if (turnDeadline) {
+                const left = Math.max(0, turnDeadline - Date.now()), ratio = left / turnMs;
+                drawRoundRect(240, 197, 320, 10, 5, 'rgba(255,255,255,0.25)');
+                drawRoundRect(240, 197, Math.max(10, 320 * ratio), 10, 5, ratio > 0.5 ? '#4ade80' : ratio > 0.25 ? '#fde047' : '#f87171');
+                ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px Arial';
+                ctx.fillText(`⏱ ${Math.ceil(left / 1000)}초`, 572, 202);
+                if (left <= 0 && (!netMode || currentTurn === netMe)) {
+                    turnDeadline = 0;
+                    if (selectedCardIndex === -1) selectedCardIndex = Math.floor(Math.random() * activeCards.length);
+                    messageLog = '시간 초과! 카드가 자동으로 선택되어 공을 뽑습니다.';
+                    triggerDualDraw();
+                }
+            }
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            if (currentState === GAME_STATE.DIFFICULTY_SELECT) {
+                ctx.font = 'bold 34px Arial'; ctx.fillStyle = '#38bdf8';
+                ctx.fillText('난이도를 선택하세요', 400, 110);
+                ctx.font = '15px Arial'; ctx.fillStyle = '#e0e7ff';
+                ctx.fillText('하 단계부터 차근차근 도전해 보세요!', 400, 160);
+                const info = { 1: ['공 4~6개 · AI 체력 3', 'AI가 자주 실수해요'], 2: ['공 5~8개 · 체력 5:5', 'AI가 꽤 잘 골라요'], 3: ['공 6~10개 · 내 체력 4', 'AI가 최선을 골라요'], 4: ['공 7~12개 · 내 체력 3:6', '완벽한 AI의 도전'] };
+                diffButtons.forEach(b => {
+                    const D = DIFFS[b.d];
+                    drawRoundRect(b.x, b.y, b.w, b.h, 14, b.hover ? '#1e293b' : 'rgba(30,41,59,0.8)', D.color, b.hover ? 3 : 1.5);
+                    ctx.fillStyle = D.color; ctx.font = 'bold 36px Arial'; ctx.fillText(D.label, b.x + b.w / 2, b.y + 38);
+                    ctx.fillStyle = '#cbd5e1'; ctx.font = '12px Arial';
+                    ctx.fillText(info[b.d][0], b.x + b.w / 2, b.y + 78);
+                    ctx.fillText(info[b.d][1], b.x + b.w / 2, b.y + 98);
+                    ctx.fillText(`⏱ ${D.ms / 1000}초`, b.x + b.w / 2, b.y + 118);
+                    if (cleared[b.d]) { ctx.font = '22px Arial'; ctx.fillText('⭐', b.x + b.w - 18, b.y + 18); }
+                });
+                diffButtons.forEach(b => {
+                    if (!unlocked(b.d)) {
+                        drawRoundRect(b.x, b.y, b.w, b.h, 14, 'rgba(30,27,75,0.85)', '#64748b', 1.5);
+                        ctx.fillStyle = '#e0e7ff'; ctx.font = '32px Arial'; ctx.fillText('🔒', b.x + b.w / 2, b.y + 50);
+                        ctx.font = 'bold 13px Arial'; ctx.fillText(`${DIFFS[[1, 2, 3].find(i => !cleared[i])].label} 클리어 시 오픈`, b.x + b.w / 2, b.y + 95);
+                    }
+                });
+                const rs = resetBtn, rArmed = Date.now() < resetUntil;
+                drawRoundRect(rs.x, rs.y, rs.w, rs.h, 10, rArmed ? '#ef4444' : 'rgba(255,255,255,0.15)', '#ffffff', 1.5);
+                ctx.fillStyle = '#ffffff'; ctx.font = 'bold 13px Arial';
+                ctx.fillText(rArmed ? '한 번 더 누르면 초기화' : '기록 초기화', rs.x + rs.w / 2, rs.y + rs.h / 2);
+                const k = backButton;
+                drawRoundRect(k.x, k.y, k.w, k.h, 10, k.hover ? '#334155' : '#0f172a', '#475569', 1.5);
+                ctx.fillStyle = '#cbd5e1'; ctx.font = 'bold 15px Arial'; ctx.fillText('← 뒤로', k.x + k.w / 2, k.y + k.h / 2);
+            } else if (currentState === GAME_STATE.GAME_OVER) {
+                if (!goBuilt) buildGo();
+                if (netMode && netResult) { ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#fde047'; ctx.font = 'bold 16px Arial'; ctx.fillText(netResult, 400, 372); }
+                if (isAiMode && winner === 1) { ctx.fillStyle = '#fbbf24'; ctx.font = 'bold 16px Arial'; ctx.fillText(difficulty === 4 ? '🏆 전설 클리어! 당신은 확률의 달인입니다!' : `⭐ ${curD().label} 단계 클리어!`, 400, 372); }
+                else if (isAiMode) { ctx.fillStyle = '#94a3b8'; ctx.font = '14px Arial'; ctx.fillText('아쉬워요, 다시 도전해 볼까요?', 400, 372); }
+                goButtons.forEach(b => {
+                    drawRoundRect(b.x, b.y, b.w, b.h, 10, b.hover ? '#10b981' : '#0f172a', b.hover ? '#34d399' : '#334155', 1.5);
+                    ctx.fillStyle = b.hover ? '#fff' : '#cbd5e1'; ctx.font = 'bold 15px Arial';
+                    ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2);
+                });
+            }
+        }
+        const _origDraw = draw;
+        draw = function () { _origDraw(); drawExtras(); };
+
+        const inBox = (p, b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+        canvas.addEventListener('mousedown', () => { downState = currentState; });
+        canvas.addEventListener('mousemove', e => {
+            const p = getMousePos(canvas, e); let any = false;
+            if (currentState === GAME_STATE.DIFFICULTY_SELECT) {
+                diffButtons.forEach(b => { b.hover = inBox(p, b) && unlocked(b.d); any = any || b.hover; });
+                backButton.hover = inBox(p, backButton); any = any || backButton.hover;
+                canvas.style.cursor = any ? 'pointer' : 'default';
+            } else if (currentState === GAME_STATE.GAME_OVER) {
+                goButtons.forEach(b => { b.hover = inBox(p, b); any = any || b.hover; });
+                canvas.style.cursor = any ? 'pointer' : 'default';
+            }
+        });
+        canvas.addEventListener('mouseup', e => {
+            if (downState !== currentState) return;
+            if (inGameNow() && inBox(getMousePos(canvas, e), gameBack)) {
+                if (Date.now() < leaveUntil) { leaveUntil = 0; turnDeadline = 0; netLeave(true); currentState = GAME_STATE.START_SCREEN; messageLog = '모드를 새롭게 선택해 주세요!'; }
+                else leaveUntil = Date.now() + 2500;
+                return;
+            }
+            const p = getMousePos(canvas, e);
+            if (currentState === GAME_STATE.DIFFICULTY_SELECT) {
+                const b = diffButtons.find(x => inBox(p, x));
+                if (b && unlocked(b.d)) { difficulty = b.d; startGame(true); }
+                else if (inBox(p, resetBtn)) {
+                    if (Date.now() < resetUntil) { cleared = {}; resetUntil = 0; try { localStorage.removeItem('pbag_cleared'); } catch (err) {} }
+                    else resetUntil = Date.now() + 2500;
+                }
+                else if (inBox(p, backButton)) currentState = GAME_STATE.START_SCREEN;
+            } else if (currentState === GAME_STATE.GAME_OVER) {
+                const b = goButtons.find(x => inBox(p, x));
+                if (!b) return;
+                if (b.id === 'menu') { netLeave(false); goBuilt = false; goButtons = []; currentState = GAME_STATE.START_SCREEN; }
+                else { if (b.id === 'next') difficulty++; startGame(true); }
+            }
+        });
+
+        // ===== 온라인 2인 대전 (room + db) =====
+        let room = null, db = null, uid = null, uapi = null, netMode = false, netMe = 1, netMatch = '', netOpp = '', netStart = 0, netResult = '';
+        let netScreen = 'menu', netCode = '', netMsg = '', netMine = null, netRank = [], rng = Math.random;
+        const tier = s => s < 200 ? '브론즈' : s < 400 ? '실버' : s < 700 ? '골드' : s < 1000 ? '플래티넘' : '다이아';
+        const mulberry = a => () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+        const seedRun = fn => { if (!netMode) return fn(); const o = Math.random; Math.random = rng; try { return fn(); } finally { Math.random = o; } };
+        { const a = resetBagRandomly; resetBagRandomly = function (...x) { return seedRun(() => a(...x)); };
+          const b = generateNewCards; generateNewCards = function (...x) { return seedRun(() => b(...x)); };
+          const c = triggerDualDraw;
+          triggerDualDraw = function (remote) {
+              if (netMode && remote !== true) { if (currentTurn !== netMe || selectedCardIndex === -1) return c(); try { room.emit('g', { m: netMatch, a: selectedCardIndex }); } catch (e) {} }
+              return seedRun(() => c());
+          }; }
+        const setPresence = p => { try { room.presence(Object.assign({ st: null, code: null, t: null }, p)); } catch (e) {} };
+        (async () => { try {
+            room = await claude.use('room'); db = await claude.use('db'); uapi = await claude.use('user');
+            if (uapi) uid = await uapi.id();
+            if (room) {
+                room.onPeers(ch => { tryMatch(); if (netMode && currentState !== GAME_STATE.GAME_OVER && ch.left.some(p => p.peer === netOpp)) oppGone(); });
+                room.on('g', m => { const d = m.data || {}; if (!netMode || m.isMe || d.m !== netMatch) return;
+                    if (d.q) oppGone();
+                    else if (d.a !== undefined && currentState === GAME_STATE.PLAYING && currentTurn !== netMe) { selectedCardIndex = d.a; triggerDualDraw(true); } });
+            }
+        } catch (e) {} })();
+        function oppGone() { if (!netMode || currentState === GAME_STATE.GAME_OVER) return; winner = netMe; players[3 - netMe].hp = 0; currentState = GAME_STATE.GAME_OVER; }
+        function tryMatch() {
+            if (!room || netMode || (netScreen !== 'queue' && netScreen !== 'code')) return;
+            const ok = netScreen === 'queue' ? p => p.presence.st === 'wait' : p => p.presence.st === 'code' && p.presence.code === netCode;
+            const c = room.peers().filter(ok).sort((a, b) => (a.presence.t - b.presence.t) || (a.peer < b.peer ? -1 : 1));
+            const i = c.findIndex(p => p.isMe); if (i < 0) return;
+            const j = i % 2 === 0 ? i + 1 : i - 1; if (!c[j]) return;
+            const ids = [c[i].peer, c[j].peer].sort();
+            netMode = true; netMatch = ids.join('|'); netMe = ids[0] === c[i].peer ? 1 : 2; netOpp = c[j].peer;
+            rng = mulberry([...netMatch].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7));
+            netResult = ''; startGame(false);
+            players[netMe].name = '나'; players[3 - netMe].name = '상대'; netStart = Date.now();
+            setPresence({ st: 'play' });
+        }
+        async function netLoadMine() { try { if (db && uid) { const s = await db.doc('ranks/' + uid).get(); netMine = s.exists ? s.data() : null; } } catch (e) {} }
+        async function netLoadRank() { try { const q = await db.collection('ranks').orderBy('score', 'desc').limit(10).get(); netRank = q.docs.map(d => d.data()); } catch (e) { netMsg = '랭킹을 불러올 수 없어요'; } }
+        async function finishNet(forceLoss) {
+            const T = Math.min((Date.now() - netStart) / 1000, 600), hp = players[netMe].hp, w = winner;
+            const win = !forceLoss && w === netMe, draw = !forceLoss && w === 'draw';
+            const delta = draw ? 0 : win ? Math.round((12 + 4 * hp) * (1.5 - T / 600)) : -Math.round(10 + 20 * T / 600);
+            const label = draw ? '무승부' : win ? '승리' : '패배';
+            netResult = `${label} ${delta >= 0 ? '+' : ''}${delta}점 (${Math.round(T)}초 · 하트 ${hp})`;
+            try {
+                const d = db.doc('ranks/' + uid), s = await d.get(), o = s.exists ? s.data() : { score: 100, w: 0, l: 0 };
+                let name = '익명' + String(uid).slice(-3);
+                try { const ps = await uapi.profiles([uid]); name = (ps[uid] && ps[uid].name) || name; } catch (e) {}
+                const score = Math.max(0, o.score + delta);
+                await d.set({ name, score, w: o.w + (win ? 1 : 0), l: o.l + (win || draw ? 0 : 1) });
+                netMine = { name, score, w: o.w + (win ? 1 : 0), l: o.l + (win || draw ? 0 : 1) };
+                netResult += ` → ${score}점 ${tier(score)}`;
+            } catch (e) { netResult += ' (점수 저장 실패)'; }
+        }
+        function netLeave(forfeit) {
+            if (!netMode) return;
+            if (forfeit && currentState === GAME_STATE.PLAYING) finishNet(true);
+            try { room.emit('g', { m: netMatch, q: 1 }); } catch (e) {}
+            netMode = false; setPresence({ st: 'idle' });
+        }
+        function netLayout() {
+            const B = (label, act, x, y, w = 300, h = 50) => ({ label, act, x, y, w, h });
+            if (netScreen === 'menu') return [B('⚡ 빠른 대전 (랭크)', 'q', 250, 170), B('🔑 방 코드 대전', 'c', 250, 235), B('🏆 랭킹 보기', 'r', 250, 300), B('👥 같은 기기 2인용', 'l', 250, 365), B('← 뒤로', 'b', 300, 450, 200, 42)];
+            if (netScreen === 'queue') return [B('취소', 'x', 300, 400, 200, 45)];
+            if (netScreen === 'code') return [...'123456789'.split('').map((n, i) => B(n, 'k' + n, 300 + (i % 3) * 70, 220 + Math.floor(i / 3) * 55, 60, 48)), B('⌫', 'bs', 300, 385, 60, 48), B('0', 'k0', 370, 385, 60, 48), B('취소', 'x', 440, 385, 60, 48)];
+            return [B('← 뒤로', 'x', 300, 520, 200, 40)];
+        }
+        function netAct(a) {
+            if (a === 'q' || a === 'c') { if (!room) { netMsg = '온라인 기능을 쓸 수 없어요 (공유 링크로 열었는지 확인)'; return; }
+                netCode = ''; netScreen = a === 'q' ? 'queue' : 'code'; if (a === 'q') { setPresence({ st: 'wait', t: Date.now() }); tryMatch(); } }
+            else if (a === 'r') { netScreen = 'rank'; netRank = []; netLoadRank(); }
+            else if (a === 'l') { netMode = false; startGame(false); }
+            else if (a === 'b') currentState = GAME_STATE.START_SCREEN;
+            else if (a === 'x') { netScreen = 'menu'; netCode = ''; setPresence({ st: 'idle' }); }
+            else if (a === 'bs') { netCode = netCode.slice(0, -1); setPresence({ st: 'idle' }); }
+            else if (a[0] === 'k' && netCode.length < 4) { netCode += a[1]; if (netCode.length === 4) { setPresence({ st: 'code', code: netCode, t: Date.now() }); tryMatch(); } }
+        }
+        function drawNet() {
+            if (currentState !== 'NET_MENU') return;
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 32px Arial';
+            ctx.fillText({ menu: '2인 대전', queue: '상대를 찾는 중...', code: '방 코드 대전', rank: '🏆 랭킹 TOP 10' }[netScreen], 400, 70);
+            ctx.font = '15px Arial'; ctx.fillStyle = '#e0e7ff';
+            if (netScreen === 'menu') ctx.fillText(netMsg || (netMine ? `내 점수 ${netMine.score}점 · ${tier(netMine.score)} · ${netMine.w}승 ${netMine.l}패` : '랭크 점수는 100점에서 시작해요'), 400, 120);
+            if (netScreen === 'queue') ctx.fillText(`대기 중 ${room ? room.peers().filter(p => p.presence.st === 'wait').length : 0}명 · 상대가 오면 자동으로 시작해요`, 400, 200);
+            if (netScreen === 'code') { ctx.font = 'bold 36px Arial'; ctx.fillStyle = '#fde047'; ctx.fillText(netCode.padEnd(4, '_').split('').join(' '), 400, 130);
+                ctx.font = '14px Arial'; ctx.fillStyle = '#e0e7ff'; ctx.fillText(netCode.length === 4 ? '같은 코드를 입력한 친구를 기다리는 중...' : '친구와 같은 4자리 숫자를 입력하세요', 400, 175); }
+            if (netScreen === 'rank') { ctx.font = 'bold 16px Arial'; ctx.fillStyle = '#ffffff';
+                if (!netRank.length) ctx.fillText(netMsg || '불러오는 중...', 400, 200);
+                netRank.forEach((r, i) => ctx.fillText(`${i + 1}. ${r.name} — ${r.score}점 (${tier(r.score)})`, 400, 130 + i * 36)); }
+            netLayout().forEach(b => { drawRoundRect(b.x, b.y, b.w, b.h, 10, 'rgba(255,255,255,0.2)', '#ffffff', 1.5); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 17px Arial'; ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2); });
+        }
+        { const _d2 = draw; draw = function () { _d2(); drawHow(); drawNet(); }; }
+        canvas.addEventListener('mouseup', e => {
+            if (currentState !== 'NET_MENU' || downState !== currentState) return;
+            const p = getMousePos(canvas, e), b = netLayout().find(x => inBox(p, x)); if (b) netAct(b.act);
+        });
+        ['mouseup', 'mousemove'].forEach(ev => window.addEventListener(ev, e => {
+            if (netMode && e.target === canvas && currentState === GAME_STATE.PLAYING && currentTurn !== netMe && !inBox(getMousePos(canvas, e), gameBack)) e.stopPropagation();
+        }, true));
+
+        const SHARE_URL = 'https://claude.ai/artifact/QRsNiZNCt2zpUBsNPHvGYf';
+        const qrBtn = { x: 640, y: 20, w: 140, h: 36 };
+        let showQR = false;
+        canvas.addEventListener('mouseup', e => {
+            if (currentState === GAME_STATE.START_SCREEN && downState === currentState && inBox(getMousePos(canvas, e), qrBtn)) showQR = true;
+        });
+        ['mouseup', 'mousemove'].forEach(ev => window.addEventListener(ev, e => {
+            if (showQR && e.target === canvas) { if (ev === 'mouseup') showQR = false; e.stopPropagation(); }
+        }, true));
+
+        // 글씨 크기 전체 +2px (20px 미만)
+        { const fd = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'font');
+          Object.defineProperty(ctx, 'font', { configurable: true, get() { return fd.get.call(this); },
+              set(v) { fd.set.call(this, String(v).replace(/(\d+(?:\.\d+)?)px/, (m, n) => (+n < 20 ? Math.round(+n + 2) : n) + 'px')); } }); }
+        // 시작 화면 규칙 그림
+        function drawHow() {
+            if (currentState !== GAME_STATE.START_SCREEN || showQR) return;
+            drawRoundRect(60, 425, 680, 150, 14, '#ffffff');
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillStyle = '#1e1b4b'; ctx.font = 'bold 16px Arial'; ctx.fillText('게임 방법', 400, 447);
+            const cx = [145, 315, 485, 655], cap = [['① 주머니 속', '공 비율 확인'], ['② 카드로', '비율 조작'], ['③ 양쪽이', '동시에 뽑기'], ['④ 빨간 공이면', '하트 -1']];
+            drawRoundRect(cx[0] - 32, 470, 64, 46, 12, '#e0e7ff', '#6366f1', 2);
+            [['#ef4444', -14, 482], ['#ef4444', 0, 482], ['#3b82f6', 14, 482], ['#3b82f6', -7, 502], ['#3b82f6', 7, 502]].forEach(([c, dx, y]) => { ctx.beginPath(); ctx.arc(cx[0] + dx, y, 7, 0, 7); ctx.fillStyle = c; ctx.fill(); });
+            ctx.font = '34px Arial'; ctx.fillText('🃏', cx[1], 494); ctx.fillText('🎲', cx[2], 494); ctx.font = '30px Arial'; ctx.fillText('🔴➡️❤️', cx[3], 494);
+            ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 18px Arial'; [230, 400, 570].forEach(x => ctx.fillText('▶', x, 494));
+            ctx.fillStyle = '#1e1b4b'; ctx.font = 'bold 13px Arial';
+            cap.forEach((t, i) => { ctx.fillText(t[0], cx[i], 538); ctx.fillText(t[1], cx[i], 558); });
+        }
+
+        // --- 게임 구동 시작 ---
+        requestAnimationFrame(draw);
+
+    </script>
+</body>
+</html>
