@@ -60,6 +60,9 @@
         }
     </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
 </head>
 <body>
 
@@ -498,11 +501,7 @@
             p1PreDrawBag = [...players[1].bag];
             p2PreDrawBag = [...players[2].bag];
 
-            // 3. 동시 뽑기 연출 개시
-            currentState = GAME_STATE.ANIMATING_DRAW;
-            dualDrawAnim.active = true;
-            dualDrawAnim.progress = 0;
-            dualDrawAnim.bagShake = 15;
+            // 3. 공 뽑기 연출은 '직접 뽑기' 화면(startPick)에서 진행
 
             // Player 1 드로우 준비
             shuffleArray(players[1].bag);
@@ -514,10 +513,7 @@
             const p2DrawnColor = players[2].bag.pop() || 'blue';
             dualDrawAnim.p2Ball.color = p2DrawnColor;
 
-            // 공 궤적 연출 후 결과 정산
-            setTimeout(() => {
-                resolveDualDrawResult(p1DrawnColor, p2DrawnColor);
-            }, 1000);
+            startPick(p1DrawnColor, p2DrawnColor);
         }
 
         // 드로우 최종 피해 적용 및 라이프 판정
@@ -1209,7 +1205,7 @@
                     const btn = startButtons[mode];
                     if (pos.x >= btn.x && pos.x <= btn.x + btn.w &&
                         pos.y >= btn.y && pos.y <= btn.y + btn.h) {
-                        if (mode === 'single') currentState = GAME_STATE.DIFFICULTY_SELECT; else if (unlocked(3)) { currentState = 'NET_MENU'; netScreen = 'menu'; netMsg = ''; netLoadMine(); }
+                        if (mode === 'single') currentState = GAME_STATE.DIFFICULTY_SELECT; else if (unlocked(3)) { netEnter(); }
                     }
                 });
             }
@@ -1403,10 +1399,10 @@
             }
         });
 
-        // ===== 온라인 2인 대전 (room + db) =====
-        let room = null, db = null, uid = null, uapi = null, netMode = false, netMe = 1, netMatch = '', netOpp = '', netStart = 0, netResult = '';
-        let netScreen = 'menu', netCode = '', netMsg = '', netMine = null, netRank = [], rng = Math.random;
-        const tier = s => s < 200 ? '브론즈' : s < 400 ? '실버' : s < 700 ? '골드' : s < 1000 ? '플래티넘' : '다이아';
+        // ===== 온라인 2인 대전 (방 코드 + 접속자 목록) =====
+        let room = null, netMode = false, netMe = 1, netMatch = '', netOpp = '', netResult = '';
+        let netScreen = 'menu', netCode = '', netMsg = '', netWait = null, netTarget = '', netInviteT = 0, netJoinAt = 0, netPage = 0, netSkip = '', rng = Math.random;
+        let netTag = Math.random().toString(36).slice(2, 5), netName = '';
         const mulberry = a => () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
         const seedRun = fn => { if (!netMode) return fn(); const o = Math.random; Math.random = rng; try { return fn(); } finally { Math.random = o; } };
         { const a = resetBagRandomly; resetBagRandomly = function (...x) { return seedRun(() => a(...x)); };
@@ -1416,85 +1412,168 @@
               if (netMode && remote !== true) { if (currentTurn !== netMe || selectedCardIndex === -1) return c(); try { room.emit('g', { m: netMatch, a: selectedCardIndex }); } catch (e) {} }
               return seedRun(() => c());
           }; }
-        const setPresence = p => { try { room.presence(Object.assign({ st: null, code: null, t: null }, p)); } catch (e) {} };
-        (async () => { try {
-            room = await claude.use('room'); db = await claude.use('db'); uapi = await claude.use('user');
-            if (uapi) uid = await uapi.id();
-            if (room) {
-                room.onPeers(ch => { tryMatch(); if (netMode && currentState !== GAME_STATE.GAME_OVER && ch.left.some(p => p.peer === netOpp)) oppGone(); });
-                room.on('g', m => { const d = m.data || {}; if (!netMode || m.isMe || d.m !== netMatch) return;
-                    if (d.q) oppGone();
-                    else if (d.a !== undefined && currentState === GAME_STATE.PLAYING && currentTurn !== netMe) { selectedCardIndex = d.a; triggerDualDraw(true); } });
-            }
-        } catch (e) {} })();
+        // presence: st(상태) code(방 코드) t(시각) pick(내가 고른 상대) inv(도전 대상) acc/dec(도전 수락/거절)
+        const setPresence = p => { try { room.presence(Object.assign({ st: null, code: null, t: null, pick: null, inv: null, acc: null, dec: null, name: netName || '익명', tag: netTag }, p)); } catch (e) {} };
+        const myPeer = () => room ? room.me : null;
+        const others = () => room ? room.peers().filter(p => !p.isMe) : [];
+        const pname = p => `${p.presence.name || '익명'} #${p.presence.tag || '000'}`;
+        const netPlayers = () => others().filter(p => p.presence.st === 'lobby' || p.presence.st === 'play').sort((a, b) => pname(a) < pname(b) ? -1 : 1);
+        // ===== Firebase 설정: 콘솔의 firebaseConfig 값으로 교체하세요 =====
+        const FIREBASE_CONFIG = {
+            apiKey: 'AIzaSyBigJqr7LpxdG_98RuJb3HHLzhw_YmlCwQ',
+            authDomain: 'probability-bag.firebaseapp.com',
+            databaseURL: 'https://probability-bag-default-rtdb.asia-southeast1.firebasedatabase.app',
+            projectId: 'probability-bag',
+            appId: '1:478554905546:web:f6fe067a77cf3d7eadcd33'
+        };
+        // Realtime Database 위에 room 인터페이스(me/peers/presence/emit/on/onPeers)를 구현
+        async function fbRoom() {
+            if (typeof firebase === 'undefined' || String(FIREBASE_CONFIG.apiKey).startsWith('YOUR_')) return null;
+            firebase.initializeApp(FIREBASE_CONFIG);
+            const my = (await firebase.auth().signInAnonymously()).user.uid, db = firebase.database();
+            const meRef = db.ref('players/' + my), mvRef = db.ref('moves/' + my);
+            let data = {}, last = null; const subs = [], hs = {};
+            db.ref('players').on('value', s => { const prev = data; data = s.val() || {}; const left = Object.keys(prev).filter(k => !data[k]).map(k => ({ peer: k })); subs.forEach(f => f({ left })); });
+            db.ref('.info/connected').on('value', s => { if (s.val()) { meRef.onDisconnect().remove(); mvRef.onDisconnect().remove(); if (last) meRef.set(last); } });
+            const onMove = s => { const v = s.val(); if (v && hs[v.k]) hs[v.k]({ data: v.d, isMe: s.key === my }); };
+            db.ref('moves').on('child_added', onMove); db.ref('moves').on('child_changed', onMove);
+            return { me: my,
+                peers: () => Object.keys(data).map(k => ({ peer: k, isMe: k === my, presence: data[k] })),
+                presence: p => { last = p; return meRef.set(p); },
+                emit: (k, d) => mvRef.set({ k, d, n: Date.now() + Math.random() }),
+                on: (k, f) => { hs[k] = f; },
+                onPeers: f => { subs.push(f); } };
+        }
+        function netAskName(force) {
+            if (netName && !force) return;
+            let n = ''; try { n = (prompt('닉네임을 입력하세요 (8자 이하)', netName) || '').trim().slice(0, 8); } catch (e) {}
+            if (n) { netName = n; try { localStorage.setItem('pbag_name', n); } catch (e) {} }
+            else if (!netName) netName = '익명' + netTag;
+        }
+        function netEnter() { currentState = 'NET_MENU'; netScreen = 'menu'; netMsg = ''; netWait = null; netAskName(false); if (room) setPresence({ st: 'lobby' }); }
+        (async () => {
+            try { netName = localStorage.getItem('pbag_name') || ''; } catch (e) {}
+            try { room = await fbRoom(); } catch (e) { console.error('Firebase 연결 실패', e); }
+            if (!room) return;
+            netTag = String(room.me).slice(-3);
+            if (currentState === 'NET_MENU' && (netScreen === 'menu' || netScreen === 'list')) setPresence({ st: 'lobby' });
+            room.onPeers(ch => { netTick(); if (netMode && currentState !== GAME_STATE.GAME_OVER && ch.left.some(p => p.peer === netOpp)) oppGone(); });
+            room.on('g', m => { const d = m.data || {}; if (!netMode || m.isMe || d.m !== netMatch) return;
+                if (d.q) oppGone();
+                else if (d.a !== undefined) netPend = d.a; });
+            setInterval(netTick, 400);
+        })();
         function oppGone() { if (!netMode || currentState === GAME_STATE.GAME_OVER) return; winner = netMe; players[3 - netMe].hp = 0; currentState = GAME_STATE.GAME_OVER; }
-        function tryMatch() {
-            if (!room || netMode || (netScreen !== 'queue' && netScreen !== 'code')) return;
-            const ok = netScreen === 'queue' ? p => p.presence.st === 'wait' : p => p.presence.st === 'code' && p.presence.code === netCode;
-            const c = room.peers().filter(ok).sort((a, b) => (a.presence.t - b.presence.t) || (a.peer < b.peer ? -1 : 1));
-            const i = c.findIndex(p => p.isMe); if (i < 0) return;
-            const j = i % 2 === 0 ? i + 1 : i - 1; if (!c[j]) return;
-            const ids = [c[i].peer, c[j].peer].sort();
-            netMode = true; netMatch = ids.join('|'); netMe = ids[0] === c[i].peer ? 1 : 2; netOpp = c[j].peer;
+        // 중복 없는 6자리 코드: 지금 접속자 누구도 쓰지 않는 코드만 발급
+        function genCode() {
+            const used = new Set(room.peers().map(p => p.presence.code).filter(Boolean)); let c;
+            do { c = String(Math.floor(Math.random() * 1e6)).padStart(6, '0'); } while (used.has(c));
+            return c;
+        }
+        // lead=true: 내가 상대를 지목(pick)하고 먼저 시작, lead=false: 상대가 나를 지목하면 시작
+        function beginMatch(opp, lead) {
+            const me = myPeer(), ids = [me, opp].sort(), code = netScreen === 'create' ? netCode : null;
+            netMode = true; netMatch = ids.join('|'); netMe = ids[0] === me ? 1 : 2; netOpp = opp;
             rng = mulberry([...netMatch].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7));
-            netResult = ''; startGame(false);
-            players[netMe].name = '나'; players[3 - netMe].name = '상대'; netStart = Date.now();
-            setPresence({ st: 'play' });
+            netResult = ''; netWait = null; netPend = null; startGame(false);
+            players[netMe].name = '나'; players[3 - netMe].name = '상대';
+            setPresence({ st: 'play', code, pick: lead ? opp : null });
         }
-        async function netLoadMine() { try { if (db && uid) { const s = await db.doc('ranks/' + uid).get(); netMine = s.exists ? s.data() : null; } } catch (e) {} }
-        async function netLoadRank() { try { const q = await db.collection('ranks').orderBy('score', 'desc').limit(10).get(); netRank = q.docs.map(d => d.data()); } catch (e) { netMsg = '랭킹을 불러올 수 없어요'; } }
-        async function finishNet(forceLoss) {
-            const T = Math.min((Date.now() - netStart) / 1000, 600), hp = players[netMe].hp, w = winner;
-            const win = !forceLoss && w === netMe, draw = !forceLoss && w === 'draw';
-            const delta = draw ? 0 : win ? Math.round((12 + 4 * hp) * (1.5 - T / 600)) : -Math.round(10 + 20 * T / 600);
-            const label = draw ? '무승부' : win ? '승리' : '패배';
-            netResult = `${label} ${delta >= 0 ? '+' : ''}${delta}점 (${Math.round(T)}초 · 하트 ${hp})`;
-            try {
-                const d = db.doc('ranks/' + uid), s = await d.get(), o = s.exists ? s.data() : { score: 100, w: 0, l: 0 };
-                let name = '익명' + String(uid).slice(-3);
-                try { const ps = await uapi.profiles([uid]); name = (ps[uid] && ps[uid].name) || name; } catch (e) {}
-                const score = Math.max(0, o.score + delta);
-                await d.set({ name, score, w: o.w + (win ? 1 : 0), l: o.l + (win || draw ? 0 : 1) });
-                netMine = { name, score, w: o.w + (win ? 1 : 0), l: o.l + (win || draw ? 0 : 1) };
-                netResult += ` → ${score}점 ${tier(score)}`;
-            } catch (e) { netResult += ' (점수 저장 실패)'; }
+        function netBack(msg) { netMsg = msg; netWait = null; netScreen = 'list'; setPresence({ st: 'lobby' }); }
+        function netFail(msg) { netMsg = msg; netWait = null; netCode = ''; setPresence({ st: 'lobby' }); }
+        function netTick() {
+            if (!room || netMode || currentState !== 'NET_MENU') return;
+            const me = myPeer(), ps = others(); if (!me) return;
+            if (netWait === 'host') {
+                const j = ps.filter(p => p.presence.st === 'join' && p.presence.code === netCode).sort((a, b) => (a.presence.t - b.presence.t) || (a.peer < b.peer ? -1 : 1))[0];
+                if (j) beginMatch(j.peer, true);
+            } else if (netWait === 'join') {
+                const o = ps.find(p => p.presence.pick === me && p.presence.code === netCode);
+                if (o) return beginMatch(o.peer, false);
+                const h = ps.find(p => p.presence.code === netCode && (p.presence.st === 'host' || p.presence.st === 'play'));
+                if (h && h.presence.pick) netFail('이미 대전 중인 방이에요');
+                else if (!h && Date.now() - netJoinAt > 3000) netFail('그 코드의 방을 찾을 수 없어요');
+            } else if (netWait === 'invite') {
+                const t = ps.find(p => p.peer === netTarget), key = me + ':' + netInviteT;
+                if (!t) netBack('상대가 나갔어요');
+                else if (t.presence.acc === key) beginMatch(t.peer, true);
+                else if (t.presence.dec === key) netBack('도전을 거절당했어요');
+                else if (Date.now() - netInviteT > 30000) netBack('응답이 없어요');
+            } else if (netWait === 'accept') {
+                const t = ps.find(p => p.peer === netTarget);
+                if (t && t.presence.pick === me) beginMatch(t.peer, false);
+                else if (!t || t.presence.inv !== me) netBack('도전이 취소됐어요');
+            }
         }
+        // 나에게 온 도전 (목록/메뉴 화면에 있을 때만 팝업)
+        function incoming() {
+            if (!room || netMode || netWait || (netScreen !== 'menu' && netScreen !== 'list')) return null;
+            const me = myPeer();
+            return others().filter(p => p.presence.st === 'lobby' && p.presence.inv === me && p.peer + ':' + p.presence.t !== netSkip).sort((a, b) => a.presence.t - b.presence.t)[0] || null;
+        }
+        function finishNet(forfeit) { netResult = forfeit ? '기권패' : winner === 'draw' ? '무승부' : winner === netMe ? '🎉 승리!' : '패배'; }
         function netLeave(forfeit) {
             if (!netMode) return;
             if (forfeit && currentState === GAME_STATE.PLAYING) finishNet(true);
             try { room.emit('g', { m: netMatch, q: 1 }); } catch (e) {}
-            netMode = false; setPresence({ st: 'idle' });
+            netMode = false; netWait = null; netScreen = 'menu'; setPresence({ st: 'idle' });
         }
         function netLayout() {
             const B = (label, act, x, y, w = 300, h = 50) => ({ label, act, x, y, w, h });
-            if (netScreen === 'menu') return [B('⚡ 빠른 대전 (랭크)', 'q', 250, 170), B('🔑 방 코드 대전', 'c', 250, 235), B('🏆 랭킹 보기', 'r', 250, 300), B('👥 같은 기기 2인용', 'l', 250, 365), B('← 뒤로', 'b', 300, 450, 200, 42)];
-            if (netScreen === 'queue') return [B('취소', 'x', 300, 400, 200, 45)];
-            if (netScreen === 'code') return [...'123456789'.split('').map((n, i) => B(n, 'k' + n, 300 + (i % 3) * 70, 220 + Math.floor(i / 3) * 55, 60, 48)), B('⌫', 'bs', 300, 385, 60, 48), B('0', 'k0', 370, 385, 60, 48), B('취소', 'x', 440, 385, 60, 48)];
-            return [B('← 뒤로', 'x', 300, 520, 200, 40)];
+            if (incoming()) return [B('수락', 'ia', 240, 350, 150, 46), B('거절', 'id', 410, 350, 150, 46)];
+            if (netScreen === 'menu') return [B('🔑 방 만들기 (코드 발급)', 'create', 250, 150), B('🔢 코드로 입장', 'join', 250, 215), B('🧑‍🤝‍🧑 접속자 목록에서 고르기', 'list', 250, 280), B('👥 같은 기기 2인용', 'l', 250, 345), B('✏️ 닉네임: ' + (netName || '미설정'), 'nick', 250, 405, 300, 44), B('← 뒤로', 'b', 300, 462, 200, 42)];
+            if (netScreen === 'join' && !netWait) return [...'123456789'.split('').map((n, i) => B(n, 'k' + n, 300 + (i % 3) * 70, 220 + Math.floor(i / 3) * 55, 60, 48)), B('⌫', 'bs', 300, 385, 60, 48), B('0', 'k0', 370, 385, 60, 48), B('취소', 'x', 440, 385, 60, 48)];
+            if (netScreen === 'list') {
+                const L = netPlayers().slice(netPage * 8, netPage * 8 + 8);
+                return [...L.map((p, i) => B(pname(p) + (p.presence.st === 'play' ? '  · 대전 중' : '  · ⚔️ 도전하기'), p.presence.st === 'play' ? null : 'p:' + p.peer, 150, 125 + i * 46, 500, 40)),
+                    B('◀', 'pp', 150, 520, 100, 40), B('← 뒤로', 'x', 300, 520, 200, 40), B('▶', 'pn', 550, 520, 100, 40)];
+            }
+            return [B('취소', 'x', 300, 400, 200, 45)];
         }
         function netAct(a) {
-            if (a === 'q' || a === 'c') { if (!room) { netMsg = '온라인 기능을 쓸 수 없어요 (공유 링크로 열었는지 확인)'; return; }
-                netCode = ''; netScreen = a === 'q' ? 'queue' : 'code'; if (a === 'q') { setPresence({ st: 'wait', t: Date.now() }); tryMatch(); } }
-            else if (a === 'r') { netScreen = 'rank'; netRank = []; netLoadRank(); }
-            else if (a === 'l') { netMode = false; startGame(false); }
-            else if (a === 'b') currentState = GAME_STATE.START_SCREEN;
-            else if (a === 'x') { netScreen = 'menu'; netCode = ''; setPresence({ st: 'idle' }); }
-            else if (a === 'bs') { netCode = netCode.slice(0, -1); setPresence({ st: 'idle' }); }
-            else if (a[0] === 'k' && netCode.length < 4) { netCode += a[1]; if (netCode.length === 4) { setPresence({ st: 'code', code: netCode, t: Date.now() }); tryMatch(); } }
+            if (!a) return;
+            const inc = incoming();
+            if (inc) { const key = inc.peer + ':' + inc.presence.t;
+                if (a === 'ia') { netTarget = inc.peer; netWait = 'accept'; netScreen = 'invite'; setPresence({ st: 'lobby', acc: key }); }
+                else if (a === 'id') { netSkip = key; setPresence({ st: 'lobby', dec: key }); }
+                return; }
+            if (a === 'create' || a === 'join' || a === 'list') {
+                if (!room) { netMsg = '온라인 연결 실패: Firebase 설정과 인터넷을 확인하세요'; return; }
+                netMsg = ''; netCode = ''; netPage = 0; netScreen = a;
+                if (a === 'create') { netCode = genCode(); netWait = 'host'; setPresence({ st: 'host', code: netCode, t: Date.now() }); } }
+            else if (a === 'nick') { netAskName(true); setPresence({ st: 'lobby' }); }
+            else if (a === 'l') { setPresence({ st: 'idle' }); netMode = false; startGame(false); }
+            else if (a === 'b') { setPresence({ st: 'idle' }); currentState = GAME_STATE.START_SCREEN; }
+            else if (a === 'x') { const inv = netScreen === 'invite'; netWait = null; netCode = ''; netMsg = ''; netScreen = inv ? 'list' : 'menu'; setPresence({ st: 'lobby' }); }
+            else if (a === 'pp') netPage = Math.max(0, netPage - 1);
+            else if (a === 'pn') { if ((netPage + 1) * 8 < netPlayers().length) netPage++; }
+            else if (a === 'bs') { netCode = netCode.slice(0, -1); netMsg = ''; }
+            else if (a.startsWith('p:')) { netTarget = a.slice(2); netInviteT = Date.now(); netWait = 'invite'; netScreen = 'invite'; netMsg = ''; setPresence({ st: 'lobby', inv: netTarget, t: netInviteT }); }
+            else if (a[0] === 'k' && netCode.length < 6) { netCode += a[1]; netMsg = '';
+                if (netCode.length === 6) { netWait = 'join'; netJoinAt = Date.now(); setPresence({ st: 'join', code: netCode, t: netJoinAt }); netTick(); } }
         }
         function drawNet() {
             if (currentState !== 'NET_MENU') return;
-            ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 32px Arial';
-            ctx.fillText({ menu: '2인 대전', queue: '상대를 찾는 중...', code: '방 코드 대전', rank: '🏆 랭킹 TOP 10' }[netScreen], 400, 70);
+            const inc = incoming(); ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 32px Arial';
+            ctx.fillText({ menu: '2인 대전', create: '🔑 방 만들기', join: '🔢 코드로 입장', list: '🧑‍🤝‍🧑 접속자 목록', invite: '⚔️ 도전 중...' }[netScreen], 400, 70);
             ctx.font = '15px Arial'; ctx.fillStyle = '#e0e7ff';
-            if (netScreen === 'menu') ctx.fillText(netMsg || (netMine ? `내 점수 ${netMine.score}점 · ${tier(netMine.score)} · ${netMine.w}승 ${netMine.l}패` : '랭크 점수는 100점에서 시작해요'), 400, 120);
-            if (netScreen === 'queue') ctx.fillText(`대기 중 ${room ? room.peers().filter(p => p.presence.st === 'wait').length : 0}명 · 상대가 오면 자동으로 시작해요`, 400, 200);
-            if (netScreen === 'code') { ctx.font = 'bold 36px Arial'; ctx.fillStyle = '#fde047'; ctx.fillText(netCode.padEnd(4, '_').split('').join(' '), 400, 130);
-                ctx.font = '14px Arial'; ctx.fillStyle = '#e0e7ff'; ctx.fillText(netCode.length === 4 ? '같은 코드를 입력한 친구를 기다리는 중...' : '친구와 같은 4자리 숫자를 입력하세요', 400, 175); }
-            if (netScreen === 'rank') { ctx.font = 'bold 16px Arial'; ctx.fillStyle = '#ffffff';
-                if (!netRank.length) ctx.fillText(netMsg || '불러오는 중...', 400, 200);
-                netRank.forEach((r, i) => ctx.fillText(`${i + 1}. ${r.name} — ${r.score}점 (${tier(r.score)})`, 400, 130 + i * 36)); }
-            netLayout().forEach(b => { drawRoundRect(b.x, b.y, b.w, b.h, 10, 'rgba(255,255,255,0.2)', '#ffffff', 1.5); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 17px Arial'; ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2); });
+            const P = netPlayers();
+            if (netScreen === 'menu') ctx.fillText(netMsg || `원하는 친구와 1:1로 대결해요 · 접속자 ${P.filter(p => p.presence.st === 'lobby').length}명`, 400, 115);
+            if (netScreen === 'create') { ctx.font = 'bold 64px Arial'; ctx.fillStyle = '#fde047'; ctx.fillText(netCode.split('').join(' '), 400, 180);
+                ctx.font = '16px Arial'; ctx.fillStyle = '#e0e7ff'; ctx.fillText('친구에게 이 코드를 알려주세요', 400, 250);
+                ctx.fillText('친구가 "코드로 입장"에 입력하면 바로 시작돼요', 400, 282); ctx.fillText('친구를 기다리는 중...', 400, 330); }
+            if (netScreen === 'join') { ctx.font = 'bold 36px Arial'; ctx.fillStyle = '#fde047'; ctx.fillText(netCode.padEnd(6, '_').split('').join(' '), 400, 130);
+                ctx.font = '14px Arial'; ctx.fillStyle = netMsg ? '#fca5a5' : '#e0e7ff';
+                ctx.fillText(netWait ? '방을 찾는 중...' : (netMsg || '친구가 만든 방의 6자리 코드를 입력하세요'), 400, 175); }
+            if (netScreen === 'list') { ctx.fillStyle = netMsg ? '#fca5a5' : '#e0e7ff'; ctx.fillText(netMsg || '도전할 상대를 눌러보세요 (2인 대전 메뉴에 들어온 사람만 보여요)', 400, 105);
+                if (!P.length) { ctx.fillStyle = '#e0e7ff'; ctx.fillText('지금 접속한 사람이 없어요. 친구에게 2인 대전 메뉴로 들어오라고 해보세요!', 400, 250); }
+                if (P.length > 8) { ctx.fillStyle = '#e0e7ff'; ctx.fillText(`${netPage + 1} / ${Math.ceil(P.length / 8)}`, 400, 500); } }
+            if (netScreen === 'invite') { const t = others().find(p => p.peer === netTarget);
+                ctx.fillText(netWait === 'accept' ? '게임을 시작하는 중...' : `${t ? pname(t) : '상대'}님의 응답을 기다리는 중... (최대 30초)`, 400, 220); }
+            if (inc) { ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, 800, 600); drawRoundRect(200, 230, 400, 190, 16, '#ffffff', '#6366f1', 3);
+                ctx.fillStyle = '#1e1b4b'; ctx.font = 'bold 20px Arial'; ctx.fillText(`${pname(inc)}님이 도전했어요!`, 400, 275);
+                ctx.font = '15px Arial'; ctx.fillText('수락하면 바로 대결이 시작돼요', 400, 312); }
+            netLayout().forEach(b => { drawRoundRect(b.x, b.y, b.w, b.h, 10, inc ? (b.act === 'ia' ? '#6366f1' : '#94a3b8') : 'rgba(255,255,255,0.2)', '#ffffff', 1.5); ctx.fillStyle = '#ffffff'; ctx.font = 'bold 17px Arial'; ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2); });
         }
         { const _d2 = draw; draw = function () { _d2(); drawHow(); drawNet(); }; }
         canvas.addEventListener('mouseup', e => {
@@ -1504,6 +1583,88 @@
         ['mouseup', 'mousemove'].forEach(ev => window.addEventListener(ev, e => {
             if (netMode && e.target === canvas && currentState === GAME_STATE.PLAYING && currentTurn !== netMe && !inBox(getMousePos(canvas, e), gameBack)) e.stopPropagation();
         }, true));
+
+        // ===== 직접 공 뽑기: 흐트러진 공 더미에서 직접 클릭 =====
+        const visRand = Math.random.bind(Math); // 연출 전용 난수 (시드 난수와 분리 → 온라인 동기화에 영향 없음)
+        let pk = null, pkMouse = { x: -1, y: -1 }, netPend = null;
+        const BALL_GRAY = ['#9ca3af', '#1f2937'], BALL_RED = ['#fca5a5', '#b91c1c'], BALL_BLUE = ['#93c5fd', '#1d4ed8'];
+        function makePit(pl) {
+            const bag = pl === 1 ? p1PreDrawBag : p2PreDrawBag, n = bag.length; if (!n) return [];
+            let r = Math.max(22, Math.min(40, 46 - n * 1.6)), balls = [];
+            for (let tries = 0; balls.length < n; tries++) {
+                if (tries > 400) { r *= 0.9; tries = 0; balls = []; }
+                const a = visRand() * 6.283, d = Math.sqrt(visRand()), br = r * (0.85 + visRand() * 0.3);
+                const x = 400 + Math.cos(a) * d * (330 - br), y = 345 + Math.sin(a) * d * (205 - br);
+                if (balls.every(b => Math.hypot(b.x - x, b.y - y) > (b.r + br) * 0.95)) balls.push({ x, y, r: br, c: bag[balls.length], ph: visRand() * 6.28 });
+            }
+            return balls;
+        }
+        function startPick(c1, c2) {
+            pk = { col: { 1: c1, 2: c2 }, who: netMode ? [netMe] : isAiMode ? [1] : [1, 2], i: 0, phase: 'pit', t0: Date.now(), sel: null, balls: [], pl: 1 };
+            currentState = 'PICKING'; pitNext();
+        }
+        function pitNext() {
+            while (pk.i < pk.who.length) { pk.pl = pk.who[pk.i]; pk.balls = makePit(pk.pl);
+                if (pk.balls.length) { pk.phase = 'pit'; pk.t0 = Date.now(); pk.sel = null; return; } pk.i++; }
+            pk.phase = 'reveal'; pk.t0 = Date.now();
+        }
+        // 어떤 공을 눌러도 미리 정해진 결과색이 나오도록, 눌린 공과 같은 색 공의 색을 맞바꿈 (구성 비율은 그대로)
+        function pitChoose(i) {
+            const b = pk.balls[i], want = pk.col[pk.pl];
+            if (b.c !== want) { const o = pk.balls.find(x => x !== b && x.c === want); if (o) o.c = b.c; b.c = want; }
+            pk.sel = i; pk.phase = 'sel'; pk.t0 = Date.now();
+        }
+        function pickTick() {
+            const t = Date.now() - pk.t0;
+            if (pk.phase === 'pit' && t > 12000) pitChoose(Math.floor(visRand() * pk.balls.length));
+            else if (pk.phase === 'sel' && t > 650) { pk.i++; pitNext(); }
+            else if (pk.phase === 'reveal' && t > 2300) { const c = pk.col; pk = null; currentState = GAME_STATE.ANIMATING_DRAW; dualDrawAnim.active = false; resolveDualDrawResult(c[1], c[2]); }
+        }
+        function pitBall(x, y, r, col, glow) {
+            if (glow) { ctx.beginPath(); ctx.arc(x, y, r + 5, 0, 6.283); ctx.fillStyle = 'rgba(253,224,71,0.35)'; ctx.fill(); }
+            const g = ctx.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.1, x, y, r); g.addColorStop(0, col[0]); g.addColorStop(1, col[1]);
+            ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = 1.5; ctx.stroke();
+            ctx.beginPath(); ctx.arc(x - r * 0.35, y - r * 0.4, r * 0.18, 0, 6.283); ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fill();
+        }
+        function drawReveal(t) {
+            ctx.fillStyle = '#ffffff'; ctx.font = 'bold 30px Arial'; ctx.fillText(t < 900 ? '두근두근... 결과는?' : '결과 공개!', 400, 70);
+            [1, 2].forEach((p, k) => {
+                const x = k ? 570 : 230, c = pk.col[p], f = Math.min(1, Math.max(0, (t - 800) / 500)), shown = f >= 0.5 ? c : null;
+                ctx.save(); ctx.translate(x + (t < 800 ? Math.sin(t / 40) * 4 : 0), 300); ctx.scale(Math.max(0.05, Math.abs(Math.cos(f * Math.PI))), 1);
+                pitBall(0, 0, 80, shown ? (shown === 'red' ? BALL_RED : BALL_BLUE) : BALL_GRAY, false); ctx.restore();
+                ctx.fillStyle = '#e0e7ff'; ctx.font = 'bold 20px Arial'; ctx.fillText(players[p].name, x, 415);
+                if (shown) { ctx.fillStyle = c === 'red' ? '#fca5a5' : '#93c5fd'; ctx.fillText(c === 'red' ? '🔴 빨간 공! 체력 -1' : '🔵 파란 공! 안전', x, 450); }
+            });
+        }
+        function drawPick() {
+            if (currentState !== 'PICKING') { pk = null; return; }
+            if (!pk) return; pickTick(); if (!pk) return;
+            const t = Date.now() - pk.t0, now = Date.now() / 1000, g = ctx.createLinearGradient(0, 0, 0, 600);
+            g.addColorStop(0, '#0f172a'); g.addColorStop(1, '#1e1b4b'); ctx.fillStyle = g; ctx.fillRect(0, 0, 800, 600);
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            if (pk.phase === 'reveal') return drawReveal(t);
+            const R = pk.balls.filter(b => b.c === 'red').length, B = pk.balls.length - R;
+            ctx.fillStyle = '#ffffff'; ctx.font = 'bold 28px Arial'; ctx.fillText(pk.who.length > 1 ? `${players[pk.pl].name}님, 공을 하나 뽑으세요!` : '공을 하나 직접 뽑아보세요!', 400, 48);
+            ctx.fillStyle = '#c7d2fe'; ctx.font = '16px Arial'; ctx.fillText(`${pk.balls.length}개 중 하나를 클릭 · 🔴 ${R}개 / 🔵 ${B}개가 섞여 있어요`, 400, 86);
+            ctx.beginPath(); ctx.ellipse(400, 345, 345, 222, 0, 0, 6.283); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fill(); ctx.strokeStyle = 'rgba(165,180,252,0.35)'; ctx.lineWidth = 3; ctx.stroke();
+            const hov = pk.phase === 'pit' ? pk.balls.map((b, k) => k).reverse().find(k => Math.hypot(pk.balls[k].x - pkMouse.x, pk.balls[k].y - pkMouse.y) <= pk.balls[k].r) : -1;
+            pk.balls.map((b, k) => k).sort((a, c) => (a === pk.sel) - (c === pk.sel)).forEach(i => {
+                const b = pk.balls[i]; let x = b.x + Math.sin(now * 1.3 + b.ph) * 2.5, y = b.y + Math.cos(now * 1.1 + b.ph) * 2.5, r = b.r, a = 1;
+                if (pk.phase === 'sel') { const f = Math.min(1, t / 650), e = f * f * (3 - 2 * f); if (i === pk.sel) { x += (400 - x) * e; y += (330 - y) * e; r *= 1 + e * 0.9; } else a = 1 - e * 0.85; }
+                if (i === hov) r *= 1.12;
+                ctx.globalAlpha = a; pitBall(x, y, r, BALL_GRAY, i === hov); ctx.globalAlpha = 1;
+            });
+            if (pk.phase === 'pit') { const ratio = Math.max(0, 1 - t / 12000); drawRoundRect(240, 575, 320, 8, 4, 'rgba(255,255,255,0.2)'); drawRoundRect(240, 575, Math.max(8, 320 * ratio), 8, 4, ratio > 0.4 ? '#4ade80' : '#f87171'); }
+        }
+        { const _d3 = draw; draw = function () { _d3(); drawPick(); }; }
+        canvas.addEventListener('mousemove', e => { pkMouse = getMousePos(canvas, e); });
+        canvas.addEventListener('mouseup', e => {
+            if (currentState !== 'PICKING' || !pk || pk.phase !== 'pit' || downState !== currentState) return;
+            const p = getMousePos(canvas, e), i = pk.balls.map((b, k) => k).reverse().find(k => Math.hypot(pk.balls[k].x - p.x, pk.balls[k].y - p.y) <= pk.balls[k].r);
+            if (i !== undefined) pitChoose(i);
+        });
+        // 상대 카드 선택 신호가 내 뽑기 화면 도중에 오면 보관했다가 PLAYING이 되면 처리
+        setInterval(() => { if (netPend !== null && netMode && currentState === GAME_STATE.PLAYING && currentTurn !== netMe) { selectedCardIndex = netPend; netPend = null; triggerDualDraw(true); } }, 100);
 
         const SHARE_URL = 'https://jiho1013.github.io/probability-bag/';
         const qrBtn = { x: 640, y: 20, w: 140, h: 36 };
