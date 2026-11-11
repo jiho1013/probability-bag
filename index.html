@@ -1460,7 +1460,8 @@
             room.onPeers(ch => { netTick(); if (netMode && currentState !== GAME_STATE.GAME_OVER && ch.left.some(p => p.peer === netOpp)) oppGone(); });
             room.on('g', m => { const d = m.data || {}; if (!netMode || m.isMe || d.m !== netMatch) return;
                 if (d.q) oppGone();
-                else if (d.a !== undefined) netPend = d.a; });
+                else if (d.a !== undefined) netPend = d.a;
+                else if (d.pk !== undefined) netPicked.add(d.pk); });
             setInterval(netTick, 400);
         })();
         function oppGone() { if (!netMode || currentState === GAME_STATE.GAME_OVER) return; winner = netMe; players[3 - netMe].hp = 0; currentState = GAME_STATE.GAME_OVER; }
@@ -1475,7 +1476,7 @@
             const me = myPeer(), ids = [me, opp].sort(), code = netScreen === 'create' ? netCode : null;
             netMode = true; netMatch = ids.join('|'); netMe = ids[0] === me ? 1 : 2; netOpp = opp;
             rng = mulberry([...netMatch].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7));
-            netResult = ''; netWait = null; netPend = null; startGame(false);
+            netResult = ''; netWait = null; netPend = null; netRound = 0; netPicked.clear(); startGame(false);
             players[netMe].name = '나'; players[3 - netMe].name = '상대';
             setPresence({ st: 'play', code, pick: lead ? opp : null });
         }
@@ -1586,7 +1587,7 @@
 
         // ===== 직접 공 뽑기: 흐트러진 공 더미에서 직접 클릭 =====
         const visRand = Math.random.bind(Math); // 연출 전용 난수 (시드 난수와 분리 → 온라인 동기화에 영향 없음)
-        let pk = null, pkMouse = { x: -1, y: -1 }, netPend = null;
+        let pk = null, pkMouse = { x: -1, y: -1 }, netPend = null, netRound = 0; const netPicked = new Set();
         const BALL_GRAY = ['#9ca3af', '#1f2937'], BALL_RED = ['#fca5a5', '#b91c1c'], BALL_BLUE = ['#93c5fd', '#1d4ed8'];
         function makePit(pl) {
             const bag = pl === 1 ? p1PreDrawBag : p2PreDrawBag, n = bag.length; if (!n) return [];
@@ -1601,12 +1602,14 @@
         }
         function startPick(c1, c2) {
             pk = { col: { 1: c1, 2: c2 }, who: netMode ? [netMe] : isAiMode ? [1] : [1, 2], i: 0, phase: 'pit', t0: Date.now(), sel: null, balls: [], pl: 1 };
+            if (netMode) pk.round = ++netRound;
             currentState = 'PICKING'; pitNext();
         }
         function pitNext() {
             while (pk.i < pk.who.length) { pk.pl = pk.who[pk.i]; pk.balls = makePit(pk.pl);
                 if (pk.balls.length) { pk.phase = 'pit'; pk.t0 = Date.now(); pk.sel = null; return; } pk.i++; }
-            pk.phase = 'reveal'; pk.t0 = Date.now();
+            pk.t0 = Date.now(); pk.phase = netMode ? 'wait' : 'reveal';
+            if (netMode) { try { room.emit('g', { m: netMatch, pk: pk.round }); } catch (e) {} }
         }
         // 어떤 공을 눌러도 미리 정해진 결과색이 나오도록, 눌린 공과 같은 색 공의 색을 맞바꿈 (구성 비율은 그대로)
         function pitChoose(i) {
@@ -1618,6 +1621,7 @@
             const t = Date.now() - pk.t0;
             if (pk.phase === 'pit' && t > 12000) pitChoose(Math.floor(visRand() * pk.balls.length));
             else if (pk.phase === 'sel' && t > 650) { pk.i++; pitNext(); }
+            else if (pk.phase === 'wait' && (netPicked.has(pk.round) || t > 20000)) { pk.phase = 'reveal'; pk.t0 = Date.now(); }
             else if (pk.phase === 'reveal' && t > 2300) { const c = pk.col; pk = null; currentState = GAME_STATE.ANIMATING_DRAW; dualDrawAnim.active = false; resolveDualDrawResult(c[1], c[2]); }
         }
         function pitBall(x, y, r, col, glow) {
@@ -1642,10 +1646,16 @@
             const t = Date.now() - pk.t0, now = Date.now() / 1000, g = ctx.createLinearGradient(0, 0, 0, 600);
             g.addColorStop(0, '#0f172a'); g.addColorStop(1, '#1e1b4b'); ctx.fillStyle = g; ctx.fillRect(0, 0, 800, 600);
             ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            if (pk.phase === 'wait') {
+                ctx.fillStyle = '#ffffff'; ctx.font = 'bold 28px Arial'; ctx.fillText('상대가 공을 뽑는 중' + '.'.repeat(1 + Math.floor(now * 2) % 3), 400, 250);
+                pitBall(400, 330, 40, BALL_GRAY, false);
+                ctx.fillStyle = '#c7d2fe'; ctx.font = '16px Arial'; ctx.fillText('내 공은 이미 골랐어요! 둘 다 뽑으면 결과가 공개돼요.', 400, 410); return;
+            }
             if (pk.phase === 'reveal') return drawReveal(t);
             const R = pk.balls.filter(b => b.c === 'red').length, B = pk.balls.length - R;
             ctx.fillStyle = '#ffffff'; ctx.font = 'bold 28px Arial'; ctx.fillText(pk.who.length > 1 ? `${players[pk.pl].name}님, 공을 하나 뽑으세요!` : '공을 하나 직접 뽑아보세요!', 400, 48);
             ctx.fillStyle = '#c7d2fe'; ctx.font = '16px Arial'; ctx.fillText(`${pk.balls.length}개 중 하나를 클릭 · 🔴 ${R}개 / 🔵 ${B}개가 섞여 있어요`, 400, 86);
+            if (netMode) { ctx.font = '14px Arial'; ctx.fillStyle = netPicked.has(pk.round) ? '#86efac' : '#c7d2fe'; ctx.fillText(netPicked.has(pk.round) ? '상대: ✅ 이미 골랐어요' : '상대: 고르는 중...', 400, 112); }
             ctx.beginPath(); ctx.ellipse(400, 345, 345, 222, 0, 0, 6.283); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fill(); ctx.strokeStyle = 'rgba(165,180,252,0.35)'; ctx.lineWidth = 3; ctx.stroke();
             const hov = pk.phase === 'pit' ? pk.balls.map((b, k) => k).reverse().find(k => Math.hypot(pk.balls[k].x - pkMouse.x, pk.balls[k].y - pkMouse.y) <= pk.balls[k].r) : -1;
             pk.balls.map((b, k) => k).sort((a, c) => (a === pk.sel) - (c === pk.sel)).forEach(i => {
