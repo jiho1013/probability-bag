@@ -63,6 +63,7 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
 </head>
 <body>
 
@@ -1399,6 +1400,51 @@
             }
         });
 
+        // ===== 랭크: 온라인 대전 전적(승/무/패)과 점수 =====
+        // 점수 = 승리 기본점 + 남은 하트 차이 × 하트점수 + (빠를수록) 속도 보너스, 무승부는 고정점수, 패배는 0점
+        const SC = { win: 10, hp: 5, speedMax: 15, speed: 2, draw: 3 };
+        let netRecorded = false, netForfeitWin = false, netRank = { list: [], me: null, pos: -1, busy: false, err: '' };
+        function calcScore(kind, hpDiff, rounds) {
+            if (kind === 'w') return SC.win + SC.hp * hpDiff + SC.speed * Math.max(0, SC.speedMax - rounds);
+            return kind === 'd' ? SC.draw : 0;
+        }
+        function recordResult(kind) {
+            if (netRecorded || !room || !room.db) return; netRecorded = true;
+            const me = players[netMe], op = players[3 - netMe];
+            const pts = netForfeitWin && kind === 'w' ? SC.win : calcScore(kind, Math.max(0, me.hp) - Math.max(0, op.hp), netRound);
+            if (kind !== 'l') netResult += ` (+${pts}점)`;
+            room.db.ref('ranks/' + room.me).transaction(cur => {
+                cur = cur || { w: 0, d: 0, l: 0, s: 0 }; cur[kind] = (cur[kind] || 0) + 1; cur.s = (cur.s || 0) + pts;
+                cur.name = netName || '익명'; cur.tag = netTag; return cur;
+            }).catch(() => {});
+        }
+        function loadRank() {
+            if (!room || !room.db) return; netRank.busy = true; netRank.err = '';
+            Promise.all([room.db.ref('ranks').orderByChild('s').limitToLast(50).once('value'), room.db.ref('ranks/' + room.me).once('value')]).then(([a, b]) => {
+                const L = []; a.forEach(c => { L.push(Object.assign({ id: c.key }, c.val())); });
+                L.sort((x, y) => (y.s - x.s) || (y.w - x.w) || (x.l - y.l));
+                netRank = { list: L, me: b.val(), pos: L.findIndex(x => x.id === room.me), busy: false, err: '' };
+            }).catch(() => { netRank.busy = false; netRank.err = '순위를 불러오지 못했어요 (규칙 게시 여부를 확인하세요)'; });
+        }
+        function drawRank() {
+            ctx.textBaseline = 'middle'; ctx.textAlign = 'center'; ctx.fillStyle = '#c7d2fe'; ctx.font = '13px Arial';
+            ctx.fillText(`온라인 대전 기록 · 승리 ${SC.win}점 + 하트 차이×${SC.hp} + 빠를수록 보너스(최대 ${SC.speed * SC.speedMax}점) · 무승부 ${SC.draw}점`, 400, 108);
+            ctx.font = 'bold 14px Arial'; ctx.fillStyle = '#fde047';
+            ctx.fillText('순위', 100, 138); ctx.fillText('닉네임', 270, 138); ctx.fillText('전적', 520, 138); ctx.fillText('점수', 700, 138);
+            if (netRank.busy && !netRank.list.length) { ctx.fillStyle = '#e0e7ff'; ctx.font = '16px Arial'; ctx.fillText('불러오는 중...', 400, 300); }
+            else if (netRank.err) { ctx.fillStyle = '#fca5a5'; ctx.font = '15px Arial'; ctx.fillText(netRank.err, 400, 300); }
+            else if (!netRank.list.length) { ctx.fillStyle = '#e0e7ff'; ctx.font = '16px Arial'; ctx.fillText('아직 기록이 없어요. 친구와 온라인 대전을 해보세요!', 400, 300); }
+            netRank.list.slice(0, 10).forEach((r, i) => {
+                const y = 168 + i * 30, mine = r.id === (room && room.me);
+                drawRoundRect(70, y - 13, 660, 27, 6, mine ? 'rgba(253,224,71,0.25)' : (i % 2 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.12)'));
+                ctx.fillStyle = mine ? '#fde047' : '#ffffff'; ctx.font = '15px Arial';
+                ctx.fillText(['🥇', '🥈', '🥉'][i] || (i + 1) + '위', 100, y);
+                ctx.textAlign = 'left'; ctx.fillText(`${r.name || '익명'} #${r.tag || '000'}`, 170, y); ctx.textAlign = 'center';
+                ctx.fillText(`${r.w || 0}승 ${r.d || 0}무 ${r.l || 0}패`, 520, y); ctx.fillText(`${r.s || 0}점`, 700, y);
+            });
+            const m = netRank.me; ctx.font = 'bold 16px Arial'; ctx.fillStyle = '#fde047';
+            ctx.fillText(m ? `내 기록: ${m.w || 0}승 ${m.d || 0}무 ${m.l || 0}패 · ${m.s || 0}점 · ${netRank.pos >= 0 ? (netRank.pos + 1) + '위' : '순위권 밖(상위 50명 기준)'}` : '내 기록: 아직 온라인 대전 기록이 없어요', 400, 495);
+        }
         // ===== 온라인 2인 대전 (방 코드 + 접속자 목록) =====
         let room = null, netMode = false, netMe = 1, netMatch = '', netOpp = '', netResult = '';
         let netScreen = 'menu', netCode = '', netMsg = '', netWait = null, netTarget = '', netInviteT = 0, netJoinAt = 0, netPage = 0, netSkip = '', rng = Math.random;
@@ -1418,13 +1464,13 @@
         const others = () => room ? room.peers().filter(p => !p.isMe) : [];
         const pname = p => `${p.presence.name || '익명'} #${p.presence.tag || '000'}`;
         const netPlayers = () => others().filter(p => p.presence.st === 'lobby' || p.presence.st === 'play').sort((a, b) => pname(a) < pname(b) ? -1 : 1);
-        // ===== Firebase 설정: 콘솔의 firebaseConfig 값으로 교체하세요 =====
-        const FIREBASE_CONFIG = {
-            apiKey: 'AIzaSyBigJqr7LpxdG_98RuJb3HHLzhw_YmlCwQ',
-            authDomain: 'probability-bag.firebaseapp.com',
-            databaseURL: 'https://probability-bag-default-rtdb.asia-southeast1.firebasedatabase.app',
-            projectId: 'probability-bag',
-            appId: '1:478554905546:web:f6fe067a77cf3d7eadcd33'
+        // ===== Firebase 설정: 같은 폴더의 firebase-config.js 에서 읽어옵니다 =====
+        const FIREBASE_CONFIG = window.PBAG_FIREBASE || {
+            apiKey: 'YOUR_API_KEY',
+            authDomain: 'YOUR_PROJECT.firebaseapp.com',
+            databaseURL: 'https://YOUR_PROJECT-default-rtdb.asia-southeast1.firebasedatabase.app',
+            projectId: 'YOUR_PROJECT',
+            appId: 'YOUR_APP_ID'
         };
         // Realtime Database 위에 room 인터페이스(me/peers/presence/emit/on/onPeers)를 구현
         async function fbRoom() {
@@ -1437,7 +1483,7 @@
             db.ref('.info/connected').on('value', s => { if (s.val()) { meRef.onDisconnect().remove(); mvRef.onDisconnect().remove(); if (last) meRef.set(last); } });
             const onMove = s => { const v = s.val(); if (v && hs[v.k]) hs[v.k]({ data: v.d, isMe: s.key === my }); };
             db.ref('moves').on('child_added', onMove); db.ref('moves').on('child_changed', onMove);
-            return { me: my,
+            return { me: my, db,
                 peers: () => Object.keys(data).map(k => ({ peer: k, isMe: k === my, presence: data[k] })),
                 presence: p => { last = p; return meRef.set(p); },
                 emit: (k, d) => mvRef.set({ k, d, n: Date.now() + Math.random() }),
@@ -1464,7 +1510,7 @@
                 else if (d.pk !== undefined) netPicked.add(d.pk); });
             setInterval(netTick, 400);
         })();
-        function oppGone() { if (!netMode || currentState === GAME_STATE.GAME_OVER) return; winner = netMe; players[3 - netMe].hp = 0; currentState = GAME_STATE.GAME_OVER; }
+        function oppGone() { if (!netMode || currentState === GAME_STATE.GAME_OVER) return; netForfeitWin = true; winner = netMe; players[3 - netMe].hp = 0; currentState = GAME_STATE.GAME_OVER; }
         // 중복 없는 6자리 코드: 지금 접속자 누구도 쓰지 않는 코드만 발급
         function genCode() {
             const used = new Set(room.peers().map(p => p.presence.code).filter(Boolean)); let c;
@@ -1476,7 +1522,7 @@
             const me = myPeer(), ids = [me, opp].sort(), code = netScreen === 'create' ? netCode : null;
             netMode = true; netMatch = ids.join('|'); netMe = ids[0] === me ? 1 : 2; netOpp = opp;
             rng = mulberry([...netMatch].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7));
-            netResult = ''; netWait = null; netPend = null; netRound = 0; netPicked.clear(); startGame(false);
+            netResult = ''; netWait = null; netPend = null; netRound = 0; netPicked.clear(); netRecorded = false; netForfeitWin = false; startGame(false);
             players[netMe].name = '나'; players[3 - netMe].name = '상대';
             setPresence({ st: 'play', code, pick: lead ? opp : null });
         }
@@ -1508,11 +1554,15 @@
         }
         // 나에게 온 도전 (목록/메뉴 화면에 있을 때만 팝업)
         function incoming() {
-            if (!room || netMode || netWait || (netScreen !== 'menu' && netScreen !== 'list')) return null;
+            if (!room || netMode || netWait || (netScreen !== 'menu' && netScreen !== 'list' && netScreen !== 'rank')) return null;
             const me = myPeer();
             return others().filter(p => p.presence.st === 'lobby' && p.presence.inv === me && p.peer + ':' + p.presence.t !== netSkip).sort((a, b) => a.presence.t - b.presence.t)[0] || null;
         }
-        function finishNet(forfeit) { netResult = forfeit ? '기권패' : winner === 'draw' ? '무승부' : winner === netMe ? '🎉 승리!' : '패배'; }
+        function finishNet(forfeit) {
+            const kind = forfeit ? 'l' : winner === 'draw' ? 'd' : winner === netMe ? 'w' : 'l';
+            netResult = forfeit ? '기권패' : kind === 'd' ? '무승부' : kind === 'w' ? '🎉 승리!' : '패배';
+            recordResult(kind);
+        }
         function netLeave(forfeit) {
             if (!netMode) return;
             if (forfeit && currentState === GAME_STATE.PLAYING) finishNet(true);
@@ -1522,8 +1572,9 @@
         function netLayout() {
             const B = (label, act, x, y, w = 300, h = 50) => ({ label, act, x, y, w, h });
             if (incoming()) return [B('수락', 'ia', 240, 350, 150, 46), B('거절', 'id', 410, 350, 150, 46)];
-            if (netScreen === 'menu') return [B('🔑 방 만들기 (코드 발급)', 'create', 250, 150), B('🔢 코드로 입장', 'join', 250, 215), B('🧑‍🤝‍🧑 접속자 목록에서 고르기', 'list', 250, 280), B('👥 같은 기기 2인용', 'l', 250, 345), B('✏️ 닉네임: ' + (netName || '미설정'), 'nick', 250, 405, 300, 44), B('← 뒤로', 'b', 300, 462, 200, 42)];
+            if (netScreen === 'menu') return [B('🔑 방 만들기 (코드 발급)', 'create', 250, 130), B('🔢 코드로 입장', 'join', 250, 187), B('🧑‍🤝‍🧑 접속자 목록에서 고르기', 'list', 250, 244), B('🏆 랭크 순위', 'rank', 250, 301), B('👥 같은 기기 2인용', 'l', 250, 358), B('✏️ 닉네임: ' + (netName || '미설정'), 'nick', 250, 418, 300, 42), B('← 뒤로', 'b', 300, 470, 200, 40)];
             if (netScreen === 'join' && !netWait) return [...'123456789'.split('').map((n, i) => B(n, 'k' + n, 300 + (i % 3) * 70, 220 + Math.floor(i / 3) * 55, 60, 48)), B('⌫', 'bs', 300, 385, 60, 48), B('0', 'k0', 370, 385, 60, 48), B('취소', 'x', 440, 385, 60, 48)];
+            if (netScreen === 'rank') return [B('🔄 새로고침', 'rr', 200, 535, 180, 42), B('← 뒤로', 'x', 420, 535, 180, 42)];
             if (netScreen === 'list') {
                 const L = netPlayers().slice(netPage * 8, netPage * 8 + 8);
                 return [...L.map((p, i) => B(pname(p) + (p.presence.st === 'play' ? '  · 대전 중' : '  · ⚔️ 도전하기'), p.presence.st === 'play' ? null : 'p:' + p.peer, 150, 125 + i * 46, 500, 40)),
@@ -1542,6 +1593,8 @@
                 if (!room) { netMsg = '온라인 연결 실패: Firebase 설정과 인터넷을 확인하세요'; return; }
                 netMsg = ''; netCode = ''; netPage = 0; netScreen = a;
                 if (a === 'create') { netCode = genCode(); netWait = 'host'; setPresence({ st: 'host', code: netCode, t: Date.now() }); } }
+            else if (a === 'rank') { if (!room) { netMsg = '온라인 연결 실패: Firebase 설정과 인터넷을 확인하세요'; return; } netMsg = ''; netScreen = 'rank'; loadRank(); }
+            else if (a === 'rr') loadRank();
             else if (a === 'nick') { netAskName(true); setPresence({ st: 'lobby' }); }
             else if (a === 'l') { setPresence({ st: 'idle' }); netMode = false; startGame(false); }
             else if (a === 'b') { setPresence({ st: 'idle' }); currentState = GAME_STATE.START_SCREEN; }
@@ -1556,7 +1609,7 @@
         function drawNet() {
             if (currentState !== 'NET_MENU') return;
             const inc = incoming(); ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 32px Arial';
-            ctx.fillText({ menu: '2인 대전', create: '🔑 방 만들기', join: '🔢 코드로 입장', list: '🧑‍🤝‍🧑 접속자 목록', invite: '⚔️ 도전 중...' }[netScreen], 400, 70);
+            ctx.fillText({ menu: '2인 대전', create: '🔑 방 만들기', join: '🔢 코드로 입장', list: '🧑‍🤝‍🧑 접속자 목록', invite: '⚔️ 도전 중...', rank: '🏆 랭크 순위' }[netScreen], 400, 70);
             ctx.font = '15px Arial'; ctx.fillStyle = '#e0e7ff';
             const P = netPlayers();
             if (netScreen === 'menu') ctx.fillText(netMsg || `원하는 친구와 1:1로 대결해요 · 접속자 ${P.filter(p => p.presence.st === 'lobby').length}명`, 400, 115);
@@ -1569,6 +1622,7 @@
             if (netScreen === 'list') { ctx.fillStyle = netMsg ? '#fca5a5' : '#e0e7ff'; ctx.fillText(netMsg || '도전할 상대를 눌러보세요 (2인 대전 메뉴에 들어온 사람만 보여요)', 400, 105);
                 if (!P.length) { ctx.fillStyle = '#e0e7ff'; ctx.fillText('지금 접속한 사람이 없어요. 친구에게 2인 대전 메뉴로 들어오라고 해보세요!', 400, 250); }
                 if (P.length > 8) { ctx.fillStyle = '#e0e7ff'; ctx.fillText(`${netPage + 1} / ${Math.ceil(P.length / 8)}`, 400, 500); } }
+            if (netScreen === 'rank') drawRank();
             if (netScreen === 'invite') { const t = others().find(p => p.peer === netTarget);
                 ctx.fillText(netWait === 'accept' ? '게임을 시작하는 중...' : `${t ? pname(t) : '상대'}님의 응답을 기다리는 중... (최대 30초)`, 400, 220); }
             if (inc) { ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, 800, 600); drawRoundRect(200, 230, 400, 190, 16, '#ffffff', '#6366f1', 3);
