@@ -1700,7 +1700,8 @@
                 if (netDel !== id) { netDel = id; setTimeout(() => { if (netDel === id) netDel = null; }, 4000); }
                 else { netDel = null; room.db.ref('ranks/' + id).remove().then(loadRank).catch(() => { netMsg = '삭제 실패: 관리자 규칙을 확인하세요'; }); } }
             else if (a === 'rr') loadRank();
-            else if (a === 'adm') { if (!room) return; netMsg = ''; if (netAdmin) { netScreen = 'admin'; loadRank(); } else adminLogin(); }
+            else if (a === 'adm') { if (!room) return; netMsg = ''; if (netAdmin) { netScreen = 'admin'; loadRank(); } else { let pin = null; try { pin = prompt('관리자 비밀번호 4자리를 입력하세요'); } catch (e) {}
+                if (pin === null) return; if (pin.trim() !== '1314') { netMsg = '비밀번호가 맞지 않아요'; return; } adminLogin(); } }
             else if (a === 'reset') adminReset();
             else if (a === 'nick') { netAskName(true); setPresence({ st: 'lobby' }); }
             else if (a === 'l') { setPresence({ st: 'idle' }); netMode = false; startGame(false); }
