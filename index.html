@@ -134,6 +134,8 @@
         const resetBtn = { x: 380, y: 425, w: 260, h: 48 };
         let resetUntil = 0;
         const inGameNow = () => currentState === GAME_STATE.PLAYING && !isAiThinking && !(isAiMode && currentTurn === 2);
+        const canLeave = () => currentState === GAME_STATE.PLAYING || currentState === GAME_STATE.ANIMATING_DRAW || currentState === 'PICKING';
+        let gameId = 0;   // 판 번호: 나간 판의 예약된 타이머가 새 화면을 건드리지 않게
         const TURN_MS = 15000; // 턴당 제한시간(밀리초)
         let turnDeadline = 0, turnMs = 15000;
         const diffButtons = [1, 2, 3, 4].map((d, i) => ({ d, x: 30 + i * 188, y: 200, w: 176, h: 190, hover: false }));
@@ -221,6 +223,7 @@
 
         // --- 초기화 및 모드 설정 ---
         function startGame(vsAi) {
+            gameId++;
             isAiMode = vsAi; netTakeover = false;
             players[1].name = "Player 1";
             goBuilt = false; goButtons = [];
@@ -579,7 +582,9 @@
             }
 
             // 생존 시 다음 교대 준비
+            const gid = gameId;
             setTimeout(() => {
+                if (gid !== gameId || currentState !== GAME_STATE.ANIMATING_DRAW) return;
                 currentTurn = currentTurn === 1 ? 2 : 1;
                 currentState = GAME_STATE.PLAYING;
                 startNewTurn(); // 다음 라운드를 시작할 때 완전 새로운 주머니로 리셋!
@@ -1396,7 +1401,7 @@
                     ctx.fillStyle = '#475569'; ctx.font = '13px Arial'; ctx.fillText('아무 곳이나 누르면 닫히어요', 400, 508);
                 }
             }
-            if (inGameNow()) {
+            if (canLeave()) {
                 const k = gameBack, armed = Date.now() < leaveUntil;
                 drawRoundRect(k.x, k.y, k.w, k.h, 8, armed ? '#ef4444' : 'rgba(40,28,125,0.5)', '#ffffff', 1.5);
                 ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#ffffff'; ctx.font = 'bold 18px Arial';
@@ -1435,8 +1440,9 @@
                 diffButtons.forEach(b => {
                     if (!unlocked(b.d)) {
                         drawRoundRect(b.x, b.y, b.w, b.h, 16, '#27235e', '#94a3b8', 1.5);
-                        ctx.fillStyle = '#ffffff'; ctx.font = '36px Arial'; ctx.fillText('🔒', b.x + b.w / 2, b.y + 70);
-                        ctx.font = '18px Arial'; ctx.fillText(`${DIFFS[[1, 2, 3].find(i => !cleared[i])].label} 클리어 시 오픈`, b.x + b.w / 2, b.y + 125, b.w - 16);
+                        ctx.globalAlpha = 0.75; ctx.fillStyle = DIFFS[b.d].color; ctx.font = '40px Arial'; ctx.fillText(DIFFS[b.d].label, b.x + b.w / 2, b.y + 40); ctx.globalAlpha = 1;
+                        ctx.fillStyle = '#ffffff'; ctx.font = '34px Arial'; ctx.fillText('🔒', b.x + b.w / 2, b.y + 98);
+                        ctx.font = '18px Arial'; ctx.fillText(`${DIFFS[b.d - 1].label} 클리어 시 오픈`, b.x + b.w / 2, b.y + 150, b.w - 16);
                     }
                 });
                 const rs = resetBtn, rArmed = Date.now() < resetUntil;
@@ -1477,7 +1483,7 @@
         });
         canvas.addEventListener('mouseup', e => {
             if (downState !== currentState) return;
-            if (inGameNow() && inBox(getMousePos(canvas, e), gameBack)) {
+            if (canLeave() && inBox(getMousePos(canvas, e), gameBack)) {
                 if (Date.now() < leaveUntil) { leaveUntil = 0; turnDeadline = 0; netLeave(true); currentState = GAME_STATE.START_SCREEN; messageLog = '모드를 새롭게 선택해 주세요!'; }
                 else leaveUntil = Date.now() + 2500;
                 return;
@@ -1791,9 +1797,9 @@
             recordResult(kind);
         }
         function netLeave(forfeit) {
-            if (netTakeover && !netMode) { if (forfeit && currentState === GAME_STATE.PLAYING) finishNet(true); netTakeover = false; return; }
+            if (netTakeover && !netMode) { if (forfeit && canLeave()) finishNet(true); netTakeover = false; return; }
             if (!netMode) return;
-            if (forfeit && currentState === GAME_STATE.PLAYING) finishNet(true);
+            if (forfeit && canLeave()) finishNet(true);
             try { room.emit('g', { m: netMatch, q: 1 }); } catch (e) {}
             netMode = false; netWait = null; netScreen = 'menu'; setPresence({ st: 'idle' });
         }
@@ -2070,6 +2076,7 @@
 
             if (t >= TR.end) { const { c1, c2 } = toPick; toPick = null; window.__realStartPick(c1, c2); pickOpenT = Date.now(); }
         }
+        { const td = triggerDualDraw; triggerDualDraw = function (...a) { if (currentState !== GAME_STATE.PLAYING) return; return td.apply(this, a); }; }
         { const _d4 = draw; draw = function () { _d4(); drawTransition(); }; }
         canvas.addEventListener('mouseleave', () => { mouseX = -1; mouseY = -1; pkMouse = { x: -1, y: -1 }; });
         canvas.addEventListener('mousemove', e => { pkMouse = getMousePos(canvas, e); });
