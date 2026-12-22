@@ -1445,6 +1445,10 @@
                         ctx.font = '18px Arial'; ctx.fillText(`${DIFFS[b.d - 1].label} 클리어 시 오픈`, b.x + b.w / 2, b.y + 150, b.w - 16);
                     }
                 });
+                { const L = diffButtons[3], bob = Math.sin(Date.now() / 300) * 3, cx = 662, ax = L.x + L.w / 2, top = L.y - 46 + bob;   // 전설 칸 위 홍보 띠
+                  ctx.beginPath(); ctx.moveTo(ax - 9, top + 35); ctx.lineTo(ax + 9, top + 35); ctx.lineTo(ax, top + 45); ctx.closePath(); ctx.fillStyle = '#facc15'; ctx.fill();
+                  drawRoundRect(cx - 128, top, 256, 37, 18, '#facc15', '#ffffff', 2.5);
+                  ctx.fillStyle = '#3b0764'; ctx.font = '20px Arial'; ctx.fillText('👑 클리어 시 명예의 전당 등극!', cx, top + 19, 240); }
                 const rs = resetBtn, rArmed = Date.now() < resetUntil;
                 drawRoundRect(rs.x, rs.y, rs.w, rs.h, 12, rArmed ? '#ef4444' : 'rgba(40,28,125,0.45)', '#ffffff', 1.5);
                 ctx.fillStyle = '#ffffff'; ctx.font = '18px Arial';
@@ -1563,16 +1567,47 @@
         }
         function loadLegends() {
             netLegends.err = '';
-            room.db.ref('legends').orderByChild('t').limitToFirst(200).once('value').then(a => {
+            room.db.ref('legends').orderByChild('t').limitToFirst(RANK_MAX).once('value').then(a => {
                 const L = []; a.forEach(c => { L.push(Object.assign({ id: c.key }, c.val())); });
                 L.sort((x, y) => (x.t || 0) - (y.t || 0));
                 netLegends = { list: L, err: '' };
             }).catch(() => { netLegends = { list: [], err: '불러오지 못했어요 (규칙 확인)' }; });
         }
+        // ===== 랭크 화면 스크롤: 순위표(rank)와 명예의 전당(leg)을 각각 휠·드래그·손가락으로 =====
+        const RANK_MAX = 500;
+        const SCR = {
+            rank: { x: 16, y: 158, w: 520, h: 300, row: 30, top: 173, off: 0, n: () => netRank.list.length },
+            leg:  { x: 538, y: 186, w: 250, h: 290, row: 25, top: 198, off: 0, n: () => netLegends.list.length }
+        };
+        const scrMax = k => Math.max(0, SCR[k].n() * SCR[k].row - SCR[k].h + 10);
+        const scrBy = (k, d) => { SCR[k].off = Math.min(scrMax(k), Math.max(0, SCR[k].off + d)); };
+        const scrAt = q => currentState === 'NET_MENU' && netScreen === 'rank' && !incoming() ? Object.keys(SCR).find(k => inBox(q, SCR[k])) : null;
+        const rowY = (k, i) => SCR[k].top + i * SCR[k].row - SCR[k].off;
+        const rowVis = (k, i) => { const y = rowY(k, i); return y - 12 >= SCR[k].y && y + 12 <= SCR[k].y + SCR[k].h; };
+        function drawScrollbar(k, x) {
+            const S = SCR[k], max = scrMax(k); if (!max) return;
+            const total = S.n() * S.row + 10, th = Math.max(30, S.h * S.h / total), ty = S.y + (S.h - th) * (S.off / max);
+            drawRoundRect(x, S.y, 6, S.h, 3, 'rgba(255,255,255,0.15)');
+            drawRoundRect(x, ty, 6, th, 3, 'rgba(255,255,255,0.75)');
+        }
+        let scrDrag = null, scrMoved = false;
+        canvas.addEventListener('wheel', e => {
+            const k = scrAt(getMousePos(canvas, e)); if (!k) return;
+            e.preventDefault(); scrBy(k, e.deltaY * (e.deltaMode === 1 ? 30 : 1));
+        }, { passive: false });
+        canvas.addEventListener('mousedown', e => { scrMoved = false; const q = getMousePos(canvas, e), k = scrAt(q); scrDrag = k ? { k, y: q.y } : null; });
+        const scrMove = q => {
+            const d = scrDrag.y - q.y;
+            if (scrMoved || Math.abs(d) > 6) { scrMoved = true; scrBy(scrDrag.k, d); scrDrag.y = q.y; }
+        };
+        window.addEventListener('mousemove', e => { if (scrDrag && (e.buttons & 1)) scrMove(getMousePos(canvas, e)); });
+        canvas.addEventListener('touchmove', e => { if (!scrDrag) return; e.preventDefault(); scrMove(getMousePos(canvas, e.touches[0])); }, { passive: false });
+        window.addEventListener('mouseup', () => { setTimeout(() => { scrDrag = null; }, 0); });
+
         function loadRank() {
             if (room && room.db) loadLegends();
             if (!room || !room.db) return; netRank.busy = true; netRank.err = '';
-            Promise.all([room.db.ref('ranks').orderByChild('s').limitToLast(50).once('value'), room.db.ref('ranks/' + room.me).once('value')]).then(([a, b]) => {
+            Promise.all([room.db.ref('ranks').orderByChild('s').limitToLast(RANK_MAX).once('value'), room.db.ref('ranks/' + room.me).once('value')]).then(([a, b]) => {
                 const L = []; a.forEach(c => { L.push(Object.assign({ id: c.key }, c.val())); });
                 L.sort((x, y) => (y.s - x.s) || (y.w - x.w) || (x.l - y.l));
                 netRank = { list: L, me: b.val(), pos: L.findIndex(x => x.id === room.me), busy: false, err: '' };
@@ -1589,30 +1624,36 @@
             if (netRank.busy && !netRank.list.length) { ctx.fillStyle = '#e0e7ff'; ctx.font = '21px Arial'; ctx.fillText('불러오는 중...', 270, 300); }
             else if (netRank.err) { ctx.fillStyle = '#fca5a5'; ctx.font = '20px Arial'; ctx.fillText(netRank.err, 270, 300, 500); }
             else if (!netRank.list.length) { ctx.fillStyle = '#e0e7ff'; ctx.font = '21px Arial'; ctx.fillText('아직 기록이 없어요. 온라인 대전을 해보세요!', 270, 300, 500); }
-            netRank.list.slice(0, 10).forEach((r, i) => {
-                const y = 168 + i * 30, mine = r.id === (room && room.me);
+            ctx.save(); ctx.beginPath(); ctx.rect(SCR.rank.x, SCR.rank.y, 512, SCR.rank.h); ctx.clip();
+            netRank.list.forEach((r, i) => {
+                const y = rowY('rank', i), mine = r.id === (room && room.me);
+                if (y < SCR.rank.y - 20 || y > SCR.rank.y + SCR.rank.h + 20) return;
                 drawRoundRect(16, y - 13, 510, 27, 6, mine ? 'rgba(253,224,71,0.25)' : (i % 2 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.12)'));
                 ctx.fillStyle = mine ? '#fde047' : '#ffffff'; ctx.font = '20px Arial';
                 ctx.fillText(['🥇', '🥈', '🥉'][i] || (i + 1) + '위', 42, y);
                 ctx.textAlign = 'left'; ctx.fillText(`${r.name || '익명'} #${r.tag || '000'}`, 72, y, 178); ctx.textAlign = 'center';
                 ctx.fillText(`${r.w || 0}승 ${r.d || 0}무 ${r.l || 0}패`, 318, y, 120); ctx.fillText(`${r.s || 0}점`, 412, y, 64);
             });
+            ctx.restore(); drawScrollbar('rank', 529);
+            if (scrMax('rank')) { ctx.fillStyle = '#c7d2fe'; ctx.font = '15px Arial'; ctx.fillText(`↕ 휠·드래그로 더 보기 (총 ${netRank.list.length}명)`, 271, 470); }
             // 오른쪽: 명예의 전당 - 전설 클리어 (먼저 깬 순서)
             drawRoundRect(538, 128, 250, 352, 16, 'rgba(60, 20, 90, 0.75)', '#fde047', 3);
             ctx.fillStyle = '#fde047'; ctx.font = '20px Arial'; ctx.fillText('👑 명예의 전당', 663, 150, 230);
-            ctx.fillStyle = '#e9d5ff'; ctx.font = '16px Arial'; ctx.fillText('전설 클리어', 663, 172);
+            ctx.fillStyle = '#e9d5ff'; ctx.font = '16px Arial'; ctx.fillText(netLegends.list.length ? `전설 클리어 · 총 ${netLegends.list.length}명` : '전설 클리어', 663, 172, 230);
             const LG = netLegends.list, LMAX = 10;
             if (netLegends.err) { ctx.fillStyle = '#fca5a5'; ctx.font = '16px Arial'; ctx.fillText(netLegends.err, 663, 300, 230); }
             else if (!LG.length) { ctx.fillStyle = '#e9d5ff'; ctx.font = '16px Arial'; ctx.fillText('아직 아무도 없어요.', 663, 290); ctx.fillText('첫 번째 주인공이 되어 보세요!', 663, 314, 230); }
-            LG.slice(0, LMAX).forEach((r, i) => {
-                const y = 198 + i * 25, mine = r.id === (room && room.me);
+            ctx.save(); ctx.beginPath(); ctx.rect(SCR.leg.x, SCR.leg.y, SCR.leg.w, SCR.leg.h); ctx.clip();
+            LG.forEach((r, i) => {
+                const y = rowY('leg', i), mine = r.id === (room && room.me);
+                if (y < SCR.leg.y - 20 || y > SCR.leg.y + SCR.leg.h + 20) return;
                 ctx.textAlign = 'left'; ctx.fillStyle = mine ? '#fde047' : '#ffffff'; ctx.font = '17px Arial';
-                ctx.fillText(`${i + 1}. ${r.name || '익명'} #${r.tag || '000'}`, 552, y, netAdmin ? 170 : 222); ctx.textAlign = 'center';
+                ctx.fillText(`${i + 1}. ${r.name || '익명'} #${r.tag || '000'}`, 552, y, netAdmin ? 162 : 218); ctx.textAlign = 'center';
             });
-            if (LG.length > LMAX) { ctx.fillStyle = '#e9d5ff'; ctx.font = '15px Arial'; ctx.fillText(`… 외 ${LG.length - LMAX}명 (총 ${LG.length}명)`, 663, 198 + LMAX * 25, 230); }
+            ctx.restore(); drawScrollbar('leg', 779);
             if (netMsg) { ctx.font = '19px Arial'; ctx.fillStyle = '#fca5a5'; ctx.fillText(netMsg, 400, 518); }
             const m = netRank.me; ctx.font = 'bold 21px Arial'; ctx.fillStyle = '#fde047';
-            ctx.fillText(m ? `내 기록: ${m.w || 0}승 ${m.d || 0}무 ${m.l || 0}패 · ${m.s || 0}점 · ${netRank.pos >= 0 ? (netRank.pos + 1) + '위' : '순위권 밖(상위 50명 기준)'}` : '내 기록: 아직 온라인 대전 기록이 없어요', 400, 495);
+            ctx.fillText(m ? `내 기록: ${m.w || 0}승 ${m.d || 0}무 ${m.l || 0}패 · ${m.s || 0}점 · ${netRank.pos >= 0 ? (netRank.pos + 1) + '위' : `순위권 밖(상위 ${RANK_MAX}명 기준)`}` : '내 기록: 아직 온라인 대전 기록이 없어요', 400, 495);
         }
         // ===== 온라인 2인 대전 (방 코드 + 접속자 목록) =====
         let room = null, netMode = false, netMe = 1, netMatch = '', netOpp = '', netResult = '';
@@ -1808,8 +1849,10 @@
             if (incoming()) return [B('수락', 'ia', 240, 350, 150, 46), B('거절', 'id', 410, 350, 150, 46)];
             if (netScreen === 'menu') return [B('🔑 방 만들기 (코드 발급)', 'create', 250, 130), B('🔢 코드로 입장', 'join', 250, 187), B('🧑‍🤝‍🧑 접속자 목록에서 고르기', 'list', 250, 244), B('🏆 랭크 순위', 'rank', 250, 301), B('👥 같은 기기 2인용', 'l', 250, 358), B('✏️ 닉네임: ' + (netName || '미설정'), 'nick', 250, 418, 300, 42), B('← 뒤로', 'b', 300, 470, 200, 40)];
             if (netScreen === 'join' && !netWait) return [...'123456789'.split('').map((n, i) => B(n, 'k' + n, 300 + (i % 3) * 70, 220 + Math.floor(i / 3) * 55, 60, 48)), B('⌫', 'bs', 300, 385, 60, 48), B('0', 'k0', 370, 385, 60, 48), B('취소', 'x', 440, 385, 60, 48)];
-            if (netScreen === 'rank') return [B('🔄 새로고침', 'rr', 120, 535, 170, 42), B('← 뒤로', 'x', 310, 535, 170, 42), B(netAdmin ? '🔧 관리자' : '🔒 관리자', 'adm', 620, 539, 130, 34), ...(netAdmin ? netRank.list.slice(0, 10).map((r, i) => B(netDel === r.id ? '정말?' : '🗑', 'del:' + r.id, 460, 168 + i * 30 - 12, 62, 25)) : []),
-                ...(netAdmin ? netLegends.list.slice(0, 10).map((r, i) => B(netDelL === r.id ? '정말?' : '🗑', 'dell:' + r.id, 724, 198 + i * 25 - 11, 58, 22)) : [])];
+            if (netScreen === 'rank') return [B('🔄 새로고침', 'rr', 120, 535, 170, 42), B('← 뒤로', 'x', 310, 535, 170, 42), B(netAdmin ? '🔧 관리자' : '🔒 관리자', 'adm', 620, 539, 130, 34),
+                ...(scrMax('rank') ? [B('▲', 'su', 494, 535, 56, 42), B('▼', 'sd', 556, 535, 56, 42)] : []),
+                ...(netAdmin ? netRank.list.map((r, i) => i).filter(i => rowVis('rank', i)).map(i => B(netDel === netRank.list[i].id ? '정말?' : '🗑', 'del:' + netRank.list[i].id, 460, rowY('rank', i) - 12, 62, 25)) : []),
+                ...(netAdmin ? netLegends.list.map((r, i) => i).filter(i => rowVis('leg', i)).map(i => B(netDelL === netLegends.list[i].id ? '정말?' : '🗑', 'dell:' + netLegends.list[i].id, 718, rowY('leg', i) - 11, 56, 22)) : [])];
             if (netScreen === 'admin') return [B(netOpenAll ? '🔓 전체 1:1 대전: 열림 (누르면 닫기)' : '🔒 전체 1:1 대전: 잠김 (누르면 열기)', 'tgl', 190, 190, 420, 52),
                 B(`🧹 접속자 목록 정리 (지금 ${netPlayers().length}명 보임)`, 'clean', 190, 254, 420, 52),
                 B(Date.now() - netConfirmT < 5000 ? '⚠️ 정말 초기화? 한 번 더 누르세요' : '🗑️ 랭크 전체 초기화', 'reset', 190, 318, 420, 52),
@@ -1832,7 +1875,9 @@
                 if (!room) { netMsg = '온라인 연결 실패: Firebase 설정과 인터넷을 확인하세요'; return; }
                 netMsg = ''; netCode = ''; netPage = 0; netScreen = a;
                 if (a === 'create') { netCode = genCode(); netWait = 'host'; setPresence({ st: 'host', code: netCode, t: Date.now() }); } }
-            else if (a === 'rank') { if (!room) { netMsg = '온라인 연결 실패: Firebase 설정과 인터넷을 확인하세요'; return; } netMsg = ''; netScreen = 'rank'; loadRank(); }
+            else if (a === 'rank') { if (!room) { netMsg = '온라인 연결 실패: Firebase 설정과 인터넷을 확인하세요'; return; } netMsg = ''; netScreen = 'rank'; SCR.rank.off = SCR.leg.off = 0; loadRank(); }
+            else if (a === 'su') scrBy('rank', -SCR.rank.row * 5);
+            else if (a === 'sd') scrBy('rank', SCR.rank.row * 5);
             else if (a === 'tgl') room.db.ref('settings/openMulti').set(!netOpenAll).catch(() => { netMsg = '변경 실패: 관리자 규칙을 확인하세요'; });
             else if (a === 'out') room.leave().then(() => room.auth.signOut()).then(() => location.reload());
             else if (a === 'clean') adminCleanPresence();
@@ -1889,7 +1934,7 @@
         }
         { const _d2 = draw; draw = function () { _d2(); drawHow(); drawNet(); }; }
         canvas.addEventListener('mouseup', e => {
-            if (currentState !== 'NET_MENU' || downState !== currentState) return;
+            if (currentState !== 'NET_MENU' || downState !== currentState || scrMoved) return;
             const p = getMousePos(canvas, e), b = netLayout().find(x => inBox(p, x)); if (b) netAct(b.act);
         });
         ['mouseup', 'mousemove'].forEach(ev => window.addEventListener(ev, e => {
